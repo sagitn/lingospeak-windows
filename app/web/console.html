@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>LingoSpeak · 工作台</title>
+  <meta name="theme-color" content="#000000">
+  <script>
+    try {
+      if (localStorage.getItem('lingo_theme') === 'light') document.documentElement.dataset.theme = 'light';
+    } catch {}
+  </script>
+  <style><!-- console.css --></style>
+</head>
+<body>
+  <header class="mast">
+    <div class="wrap bar">
+      <a class="brand" href="#home" aria-label="LingoSpeak 工作台">
+        <svg viewBox="0 0 40 40" width="38" height="38" aria-hidden="true">
+          <path fill="#1784fc" d="M2 15C2 6 9 2 20 2s18 5 18 17-8 17-18 17c-2 0-5 0-7-1l-6 3q-2 1-2-2l1-6Q2 26 2 19Z"/>
+          <path fill="none" stroke="#fff" stroke-linecap="round" stroke-width="3.5" d="M11 17v4m6-10v16m6-13v10m6-7v4"/>
+        </svg>
+        <span>Lingo<b>Speak</b></span>
+      </a>
+      <nav aria-label="主导航">
+        <a href="#home" data-i="grid">工作台</a>
+        <a href="#devices" data-i="devices">设备管理</a>
+        <a href="#schedule" data-i="calendar">定时计划</a>
+        <a href="#stats" data-i="chart">经验统计</a>
+        <a href="#logs" data-i="log">运行日志</a>
+      </nav>
+      <div class="system">
+        <span id="server" class="status" role="status">连接中</span>
+        <button id="refresh" class="icon-btn" data-i="refresh" aria-label="刷新数据" title="刷新数据"></button>
+        <button id="theme" class="icon-btn" aria-label="切换明暗主题"></button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <div id="warning" role="alert" hidden></div>
+    <section id="home" class="page">
+      <h1 class="sr">工作台</h1>
+      <div class="sky">
+        <!-- sky.svg -->
+        <div class="metrics">
+          <a class="metric main-stat" href="#stats">
+            <span data-i="bolt">今日经验</span>
+            <strong id="gain">—</strong><small>XP</small>
+          </a>
+          <a class="metric" href="#devices">
+            <span data-i="devices">在线设备</span>
+            <strong id="online">—</strong><small>台</small>
+          </a>
+          <div class="metric">
+            <span data-i="activity">运行任务</span>
+            <strong id="running">—</strong><small>个</small>
+          </div>
+        </div>
+      </div>
+      <article class="panel" id="live" hidden>
+        <div class="row"><h2 data-i="activity">运行中</h2><button id="stop" class="danger" data-i="stop">全部停止</button></div>
+        <div id="tasklist"></div>
+      </article>
+      <div class="home-grid">
+        <article class="panel launch">
+          <div class="row">
+            <h2 data-i="playCircle">快速启动</h2>
+            <button id="configure" class="text" data-i="tune">读课设置</button>
+          </div>
+          <div class="segment" id="modes" role="group" aria-label="任务模式">
+            <button data-mode="reading" data-i="book" aria-pressed="true">读课</button>
+            <button data-mode="playback_forever" data-i="infinity" aria-pressed="false">无限刷分</button>
+          </div>
+          <div class="row pick-heading">
+            <h3 id="pickLabel">选择设备</h3>
+            <button id="selectAll" class="link" hidden>全选</button>
+            <a id="manage" class="link" href="#devices">管理设备<i data-i="right"></i></a>
+          </div>
+          <div id="picks" role="group" aria-labelledby="pickLabel"><div class="empty">正在读取设备…</div></div>
+          <div class="launch-foot">
+            <div id="readingOptions" class="inline">
+              <label class="toggle"><input type="checkbox" switch id="farmchk">高分模式</label>
+              <span id="resetNote" hidden>将重置进度</span>
+            </div>
+            <label id="target" hidden>目标经验<input id="targetxp" type="number" inputmode="numeric" min="1" step="1" placeholder="不限" aria-label="每个账号目标新增经验"><small>XP</small></label>
+            <button id="start" class="primary" data-i="play" disabled>开始读课</button>
+          </div>
+          <div class="row launch-note" hidden>
+            <small id="launchHint"></small>
+            <button id="clearTarget" class="link" type="button" hidden>清空目标</button>
+          </div>
+        </article>
+        <article class="panel plan">
+          <div class="row">
+            <h2 data-i="calendar"><a href="#schedule">定时读课</a></h2>
+            <input type="checkbox" switch class="daily" aria-label="定时读课">
+          </div>
+          <div class="plan-time">
+            <div class="inline">
+              <b id="clock">--:--</b>
+              <button class="icon-btn" id="editTime" data-i="edit" title="修改时间" aria-label="修改时间"></button>
+            </div>
+            <p id="nextRun">正在读取计划…</p>
+          </div>
+          <div class="plan-settings">
+            <a href="#schedule" class="row"><span>执行设备</span><span class="inline"><span id="queueSummary">—</span><i data-i="right"></i></span></a>
+            <label class="row">读课后无限刷分<input type="checkbox" switch class="after"></label>
+          </div>
+        </article>
+      </div>
+      <article class="panel history">
+        <div class="row">
+          <h2 data-i="history">最近任务</h2>
+          <a class="link" href="#logs">查看日志<i data-i="right"></i></a>
+        </div>
+        <div class="runs-label"><span>任务类型</span><span>设备</span><span>账号</span><span>开始时间</span><span>新增经验</span><span>状态</span></div>
+        <div id="recent" aria-label="最近任务"><div class="empty">正在读取记录…</div></div>
+      </article>
+    </section>
+
+    <section id="devices" class="page" hidden>
+      <div class="page-title row"><h1>设备管理</h1><button class="primary" id="add" data-i="plus">添加设备</button></div>
+      <article class="panel">
+        <div class="row"><h2 data-i="devices">我的设备</h2><button class="text" id="reloadDevices" data-i="refresh">刷新设备</button></div>
+        <div id="devs"></div>
+      </article>
+      <div class="pair-grid">
+        <article class="panel">
+          <div class="row"><h2 data-i="cast">设备投屏</h2><span class="status" id="scrbadge">检测中</span></div>
+          <p id="castLabel">每台设备在电脑桌面打开一个独立窗口。</p>
+          <div id="castList" aria-label="各设备投屏状态"></div>
+          <div class="cast-actions">
+            <button class="secondary" id="cast" disabled>全部投屏</button>
+            <button class="secondary" id="tileCast" disabled>并排显示</button>
+            <button class="text" id="stopCasts" disabled>全部关闭</button>
+          </div>
+        </article>
+        <article class="panel">
+          <div class="row"><h2 data-i="chip">OCR 加速</h2><span class="status" id="gpubadge">检测中</span></div>
+          <p id="gpuBrief"></p>
+          <button class="secondary" id="probe" data-i="refresh">重新检测</button>
+          <details><summary>推理详情</summary><div id="gpudetail"></div></details>
+        </article>
+      </div>
+    </section>
+
+    <section id="schedule" class="page" hidden>
+      <div class="page-title"><h1>定时计划</h1></div>
+      <div class="schedule-grid">
+        <article class="panel">
+          <div class="row"><h2 data-i="calendar">每天读课</h2><input type="checkbox" switch class="daily" aria-label="每天读课"></div>
+          <form id="dailyForm">
+            <label for="dlytime">开始时间</label>
+            <div class="inline"><input type="time" id="dlytime" required><button class="secondary">保存时间</button></div>
+            <small id="dlyinfo"></small>
+          </form>
+          <label class="option"><span>读完后无限刷分<small>全部读完后并行刷分，次日读课前 30 秒停止。</small></span><input type="checkbox" switch class="after"></label>
+          <button class="text" data-open="speed" data-i="tune">刷分间隔</button>
+        </article>
+        <article class="panel">
+          <div class="row"><h2 data-i="devices">执行顺序</h2><span id="queueCount" class="sub"></span></div>
+          <p id="queueHint"></p>
+          <div id="dlydevlist"></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="stats" class="page" hidden>
+      <div class="page-title row"><h1>经验统计</h1><button class="secondary" id="reloadStats" data-i="refresh">刷新统计</button></div>
+      <article class="panel">
+        <div class="row"><h2 data-i="chart">近 7 天经验</h2><span id="weekTotal" class="accent"></span></div>
+        <div id="chart"></div>
+      </article>
+      <article class="panel">
+        <div class="row"><h2 data-i="users">账号明细</h2><small>按最近活动排序</small></div>
+        <div id="statistics"></div>
+        <small>累计变化 = 当前经验 − 该 UI 首次记录的经验。今日新增只计任务期间观测到的增长。</small>
+      </article>
+    </section>
+
+    <section id="logs" class="page" hidden>
+      <div class="page-title row"><h1>运行日志</h1><button class="secondary" id="autorefbtn" data-i="pause">暂停自动刷新</button></div>
+      <article class="panel">
+        <div class="toolbar">
+          <select id="logsel" aria-label="日志文件"></select>
+          <select id="logfilter" aria-label="筛选日志"><option value="summary">摘要</option><option value="errors">异常与恢复</option><option value="all">全部（含逐句）</option></select>
+          <button id="reloadLogs" class="secondary" data-i="refresh">重载</button>
+        </div>
+        <div class="row log-meta"><span id="logdev"></span><span id="logcount"></span></div>
+        <pre tabindex="0" aria-label="日志内容" id="log"></pre>
+        <details><summary>技术详情 · 堆栈与警告</summary><pre id="logdetails"></pre></details>
+      </article>
+    </section>
+    <footer><span id="host"></span><span id="synced"></span></footer>
+  </main>
+
+  <dialog id="reading" aria-labelledby="readingTitle">
+    <div class="row"><h2 id="readingTitle">读课设置</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
+    <label class="option"><span>高分模式<small>仅练习 Beginner 1。得分超过 90 后锁题，连续两次未达标换句。与普通模式共用每日评分额度。</small></span><input type="checkbox" switch id="farmExtra"></label>
+    <label class="option"><span>强制横屏<small>下次读课时锁定为横屏，关闭时由 UiAutomation 控制方向。</small></span><input type="checkbox" switch id="flchk"></label>
+    <label class="option"><span>换账号，重置今日进度<small>仅下次开始读课时重置计数和进度。</small></span><input type="checkbox" switch id="rstchk"></label>
+    <button data-close class="primary wide">完成</button>
+  </dialog>
+  <dialog id="speed" aria-labelledby="speedTitle">
+    <div class="row"><h2 id="speedTitle">刷分间隔</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
+    <form id="timing">
+      <fieldset disabled>
+        <legend>播放后 / 翻题后（毫秒）</legend>
+        <div id="presets">
+          <button type="button" data-pair="300/300">300 / 300</button>
+          <button type="button" data-pair="450/300">450 / 300</button>
+          <button type="button" data-pair="800/450">800 / 450</button>
+          <button type="button" data-pair="1100/1100">1100 / 1100</button>
+        </div>
+        <div class="timing-fields">
+          <label>播放后<input name="play" type="number" inputmode="numeric" min="0" max="3000" required></label>
+          <label>翻题后<input name="next" type="number" inputmode="numeric" min="0" max="3000" required></label>
+          <label>入章等待<input name="entry" type="number" inputmode="numeric" min="0" max="3000" required></label>
+        </div>
+        <small>可填 0–3000 毫秒。选择预设会立即保存前两项，入章等待独立设置。</small>
+        <div class="row dialog-foot"><span id="timingmsg" role="status"></span><button class="primary">保存间隔</button></div>
+      </fieldset>
+    </form>
+  </dialog>
+  <dialog id="connection" aria-labelledby="addTitle">
+    <div class="row"><h2 id="addTitle">添加设备</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
+    <div class="segment"><button id="chooseConnect" aria-pressed="true">连接设备</button><button id="choosePair" aria-pressed="false">无线配对</button></div>
+    <form id="connectForm" class="stack">
+      <label>设备地址<input autocomplete="off" id="addr" placeholder="IP 或 IP:端口" required></label>
+      <small>USB 设备会自动显示。无线连接请使用调试页面的连接端口。</small>
+      <div class="row"><button id="disconnect" type="button" class="text">断开连接</button><button class="primary">连接并选定</button></div>
+    </form>
+    <form id="pairForm" class="stack" hidden>
+      <label>配对地址<input id="paddr" autocomplete="off" placeholder="IP:配对端口" required></label>
+      <label>配对码<input id="pcode" autocomplete="off" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="6 位数字" required></label>
+      <small>配对完成后，切回「连接设备」填写连接端口。</small>
+      <button class="primary">配对</button>
+    </form>
+  </dialog>
+  <dialog id="rename" aria-labelledby="remarkTitle">
+    <div class="row"><h2 id="remarkTitle">设备备注</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
+    <form id="renameForm" class="stack">
+      <label><span id="remarkDevice"></span><input id="remark" placeholder="输入新名称"></label>
+      <div class="row"><button type="button" class="text" id="clearRemark">清除备注</button><button class="primary">保存</button></div>
+    </form>
+  </dialog>
+  <dialog id="info" aria-labelledby="infoTitle">
+    <div class="row"><h2 id="infoTitle">任务详情</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
+    <dl id="facts"></dl>
+    <button class="secondary wide" id="infoLog" data-i="log">查看日志列表</button>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <script><!-- console.js --></script>
+</body>
+</html>

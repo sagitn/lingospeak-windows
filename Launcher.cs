@@ -1,0 +1,311 @@
+// Windows 10/11 x64, .NET Framework 4.8. No external installer or elevation.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Net;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+
+[assembly: AssemblyTitle("LingoSpeak")]
+[assembly: AssemblyProduct("LingoSpeak for Windows")]
+
+internal static class Launcher {
+    const string Repo = "sagitn/lingospeak-windows";
+    const string Raw = "https://raw.githubusercontent.com/" + Repo + "/";
+    const int MaxIndex = 262144;
+    static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+    static string Root, Current, Previous, Cache, Versions;
+    static FileStream Bundle;
+    static Release Seed;
+    static readonly Dictionary<string, long> Offsets = new Dictionary<string, long>();
+    static int Downloads;
+    static long Bytes;
+
+    class Item {
+        internal string Name, Hash, Url;
+        internal int Size;
+        internal bool App { get { return Name.StartsWith("app/", StringComparison.Ordinal); } }
+    }
+
+    class Release {
+        internal byte[] Index;
+        internal Version Number;
+        internal readonly List<Item> Items = new List<Item>();
+        internal string App { get { return Path.Combine(Versions, Number.ToString()); } }
+        internal string Runtime;
+        internal Release(byte[] signed) {
+            Index = signed;
+            int split = Array.IndexOf(signed, (byte)10);
+            if (split <= 0 || signed.Length > MaxIndex) throw new InvalidDataException("版本清单无效");
+            byte[] data = signed.Skip(split+1).ToArray();
+            using (var rsa = new RSACryptoServiceProvider(new CspParameters(24) {
+                    Flags = CspProviderFlags.CreateEphemeralKey })) {
+                rsa.PersistKeyInCsp = false;
+                rsa.FromXmlString(ReleaseKey.Xml);
+                if (!rsa.VerifyData(data, "SHA256", Convert.FromBase64String(Utf8.GetString(signed, 0, split))))
+                    throw new InvalidDataException("更新签名错误");
+            }
+            var lines = Utf8.GetString(data).TrimEnd('\n').Split('\n');
+            if (!Regex.IsMatch(lines[0], @"^LingoSpeak/1\t\d+\.\d+\.\d+$"))
+                throw new InvalidDataException("请从 GitHub Releases 获取新版启动器");
+            Number = new Version(lines[0].Split('\t')[1]);
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string line in lines.Skip(1)) {
+                string[] f = line.Split('\t');
+                if (f.Length != 4 || !Regex.IsMatch(f[0], "^[0-9a-f]{64}$"))
+                    throw new InvalidDataException("清单字段无效");
+                var x = new Item { Hash=f[0], Size=int.Parse(f[1]), Name=f[2], Url=f[3] };
+                if (x.Size < 1 || x.Size > 536870912 || !names.Add(x.Name) ||
+                    !Regex.IsMatch(x.Name, @"^(app/([A-Za-z0-9_-]+/)*[\w.-]+\.(py|js|css|html|svg)|lib/[\w.+-]+\.(whl|zip))$"))
+                    throw new InvalidDataException("更新文件名或大小无效");
+                if (x.App) x.Url = Raw + "v" + Number + "/" + x.Name;
+                else if (!(x.Url.StartsWith("https://files.pythonhosted.org/packages/", StringComparison.Ordinal) ||
+                           x.Url.StartsWith("https://www.python.org/ftp/python/", StringComparison.Ordinal) ||
+                           x.Url.StartsWith("https://github.com/Genymobile/scrcpy/releases/download/", StringComparison.Ordinal)))
+                    throw new InvalidDataException("依赖来源无效");
+                Items.Add(x);
+            }
+            if (!names.Contains("app/desktop.py")) throw new InvalidDataException("缺少入口");
+            var libs = Items.Where(x => !x.App).Select(x => x.Name + ":" + x.Hash);
+            Runtime = Path.Combine(Root, "runtime", Digest(new MemoryStream(Utf8.GetBytes(string.Join("\n", libs)))).Substring(0,24));
+        }
+    }
+
+    static string Digest(Stream s) {
+        using (var hash = SHA256.Create())
+            return BitConverter.ToString(hash.ComputeHash(s)).Replace("-", "").ToLowerInvariant();
+    }
+    static bool Valid(string path, Item x) {
+        if (!File.Exists(path) || new FileInfo(path).Length != x.Size) return false;
+        using (var s = File.OpenRead(path)) return Digest(s) == x.Hash;
+    }
+    static void ReadSeed() {
+        // Ordered unmodified files, signed index, 32-bit index length, magic.
+        Bundle.Seek(-8, SeekOrigin.End);
+        var r = new BinaryReader(Bundle);
+        int n = r.ReadInt32();
+        if (n <= 0 || n > MaxIndex || r.ReadUInt32() != 0x3157534c)
+            throw new InvalidDataException("请从 Releases 下载完整的 LingoSpeak.exe");
+        long pos = Bundle.Seek(-8-n, SeekOrigin.End);
+        Seed = new Release(r.ReadBytes(n));
+        foreach (var item in Seed.Items.AsEnumerable().Reverse()) {
+            pos -= item.Size;
+            if (pos < 2) throw new InvalidDataException("内置资源不完整");
+            Offsets[item.Hash] = pos;
+        }
+    }
+    static void Copy(Stream input, Stream output, long limit, bool exact) {
+        var buf = new byte[81920];
+        while (limit > 0) {
+            int n = input.Read(buf, 0, (int)Math.Min(buf.Length, limit));
+            if (n == 0) {
+                if (exact) throw new EndOfStreamException();
+                return;
+            }
+            output.Write(buf, 0, n);
+            limit -= n;
+        }
+        if (!exact && input.ReadByte() >= 0) throw new InvalidDataException("下载超出预期大小");
+    }
+    static void Fetch(string url, Stream dest, int limit, int timeout) {
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.Timeout = timeout;
+        req.ReadWriteTimeout = timeout;
+        req.UserAgent = "LingoSpeak-Windows/1";
+        req.UseDefaultCredentials = false;
+        req.MaximumAutomaticRedirections = 5;
+        using (var response = req.GetResponse()) {
+            if (response.ResponseUri.Scheme != Uri.UriSchemeHttps) throw new InvalidDataException("需要 HTTPS");
+            using (var input = response.GetResponseStream()) Copy(input, dest, limit, false);
+        }
+    }
+    static Release Latest() {
+        using (var m = new MemoryStream()) {
+            Fetch(Raw + "main/stable.txt", m, MaxIndex, 6000);
+            return new Release(m.ToArray());
+        }
+    }
+    static string Obtain(Item x, bool offline) {
+        string path = Path.Combine(Cache, x.Hash);
+        if (Valid(path, x)) return path;
+        string temp = path + ".part";
+        try {
+            using (var dest = File.Create(temp)) {
+                long offset;
+                if (Offsets.TryGetValue(x.Hash, out offset)) {
+                    Bundle.Position = offset;
+                    Copy(Bundle, dest, x.Size, true);
+                } else {
+                    if (offline) throw new IOException("本地缺少 " + x.Name);
+                    Console.WriteLine("下载 {0}  {1:N0} B", x.Name, x.Size);
+                    Fetch(x.Url, dest, x.Size, 90000);
+                    Downloads++;
+                    Bytes += x.Size;
+                }
+            }
+            if (!Valid(temp, x)) throw new InvalidDataException("文件校验失败：" + x.Name);
+            if (File.Exists(path)) File.Delete(path);
+            File.Move(temp, path);
+            return path;
+        } finally { File.Delete(temp); }
+    }
+    static void Unpack(string archive, string name, string dir) {
+        using (var input = File.OpenRead(archive))
+        using (var z = new ZipArchive(input, ZipArchiveMode.Read)) {
+            foreach (var e in z.Entries) {
+                string f = e.FullName;
+                if (f.EndsWith("/")) continue;
+                if (f.Contains("\\") || f.Contains(":") || f.Split('/').Any(s => s == "" || s == "." || s == ".."))
+                    throw new InvalidDataException("压缩包路径无效");
+                if (name.StartsWith("lib/python-")) {
+                    if (f == "python312._pth") continue;
+                    f = "python/" + f;
+                } else if (name.StartsWith("lib/scrcpy-")) {
+                    f = "tools/" + f.Substring(f.IndexOf('/') + 1);
+                } else if (f.Contains(".data/")) {
+                    if (!name.StartsWith("lib/msvc_runtime-") ||
+                        !Regex.IsMatch(f, @"^[^/]+\.data/data/[^/]+\.dll$")) continue;
+                    f = "python/" + Path.GetFileName(f);
+                } else f = "site/" + f;
+                string dst = Path.GetFullPath(Path.Combine(dir, f));
+                if (!dst.StartsWith(dir + "\\", StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException();
+                Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                using (var src = e.Open())
+                using (var file = new FileStream(dst, FileMode.CreateNew)) src.CopyTo(file);
+            }
+        }
+    }
+    static void InstallRuntime(Release v, bool offline) {
+        if (Directory.Exists(v.Runtime)) return;
+        Console.WriteLine("正在准备独立运行环境，首次启动可能需要一些时间…");
+        string temp = v.Runtime + "." + Guid.NewGuid().ToString("N").Substring(0,8);
+        Directory.CreateDirectory(temp);
+        try {
+            foreach (var x in v.Items.Where(i => !i.App))
+                Unpack(Obtain(x, offline), x.Name, temp);
+            File.WriteAllText(Path.Combine(temp, @"python\python312._pth"),
+                              "python312.zip\n.\n..\\site\n", Utf8);
+            Directory.Move(temp, v.Runtime);
+        } finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+    }
+    static int Run(Release v, bool test, string[] args) {
+        string work = Path.Combine(Root, "data");
+        Directory.CreateDirectory(work);
+        string entry = Path.Combine(v.App, "desktop.py");
+        string extra = test ? " --self-test" :
+            (args.Contains("--lan") ? " --lan" : "") + (args.Contains("--no-browser") ? " --no-browser" : "");
+        var psi = new ProcessStartInfo(Path.Combine(v.Runtime, @"python\python.exe"),
+                    "-B -X utf8 \"" + entry + "\"" + extra) { WorkingDirectory=work, UseShellExecute=false };
+        using (var p = Process.Start(psi)) {
+            if (test && !p.WaitForExit(120000)) { p.Kill(); throw new TimeoutException("运行环境自检超时"); }
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+    }
+    static void CheckApp(Release v) {
+        foreach (var x in v.Items.Where(i => i.App))
+            if (!Valid(Path.Combine(v.App, x.Name.Substring(4)), x))
+                throw new InvalidDataException("应用校验失败：" + x.Name);
+    }
+    static void Activate(Release v, bool offline) {
+        Console.WriteLine("准备版本 {0}", v.Number);
+        InstallRuntime(v, offline);
+        if (!Directory.Exists(v.App)) {
+            string temp = v.App + "." + Guid.NewGuid().ToString("N");
+            Directory.CreateDirectory(temp);
+            try {
+                foreach (var x in v.Items.Where(i => i.App)) {
+                    string dst = Path.Combine(temp, x.Name.Substring(4));
+                    Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                    File.Copy(Obtain(x, offline), dst);
+                }
+                Directory.Move(temp, v.App);
+            } finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+        }
+        CheckApp(v);
+        if (Run(v, true, new string[0]) != 0) throw new InvalidDataException("新版自检未通过");
+        string next = Current + ".new";
+        File.WriteAllBytes(next, v.Index);
+        if (File.Exists(Current)) File.Replace(next, Current, Previous);
+        else File.Move(next, Current);
+        Console.WriteLine("已启用 {0}，联网下载 {1} 个文件，共 {2:N0} B。", v.Number, Downloads, Bytes);
+    }
+    static int Start(string[] args) {
+        ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+        Current = Path.Combine(Root, "current.txt");
+        Previous = Path.Combine(Root, "previous.txt");
+        Cache = Directory.CreateDirectory(Path.Combine(Root, "cache")).FullName;
+        Versions = Directory.CreateDirectory(Path.Combine(Root, "versions")).FullName;
+        ReadSeed();
+        Release v = File.Exists(Current) ? new Release(File.ReadAllBytes(Current)) : null;
+        bool rollback = args.Contains("--rollback"), check = args.Contains("--check");
+        bool offline = args.Contains("--offline") || rollback;
+        if (rollback) {
+            if (v == null || !File.Exists(Previous)) throw new IOException("没有可回退的版本");
+            var old = new Release(File.ReadAllBytes(Previous));
+            if (old.Number >= v.Number) throw new IOException("已经回退");
+            Activate(old, true);
+            return 0;
+        }
+        if (v == null) {
+            Activate(Seed, true);
+            v = Seed;
+        }
+        if (check) {
+            var candidate = Latest();
+            Console.WriteLine("本机 {0}，线上 {1}。", v.Number, candidate.Number);
+            return 0;
+        }
+        Version high = v.Number;
+        if (File.Exists(Previous) && !args.Contains("--update")) {
+            var prev = new Release(File.ReadAllBytes(Previous));
+            if (prev.Number > high) high = prev.Number;
+        }
+        try {
+            if (Seed.Number > high) { Activate(Seed, true); v = Seed; high = v.Number; }
+            if (!offline) {
+                Console.WriteLine("检查 GitHub 更新…");
+                var latest = Latest();
+                if (latest.Number > high) { Activate(latest, false); v = latest; }
+                else Console.WriteLine("没有待安装的更新。");
+            }
+        } catch (Exception ex) {
+            Console.Error.WriteLine("更新未完成，保留 {0}：{1}", v.Number, ex.Message);
+            if (args.Contains("--update")) return 2;
+        }
+        CheckApp(v);
+        Console.WriteLine("LingoSpeak {0}", v.Number);
+        if (args.Contains("--update")) return 0;
+        return Run(v, args.Contains("--self-test"), args);
+    }
+    public static int Main(string[] args) {
+        Console.OutputEncoding = new UTF8Encoding(false);
+        string exe = Assembly.GetExecutingAssembly().Location;
+        Root = args.Contains("--portable") ? Path.Combine(Path.GetDirectoryName(exe), "LingoSpeak.local")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LingoSpeak");
+        try {
+            Directory.CreateDirectory(Root);
+            using (Bundle = File.OpenRead(exe))
+            using (var guard = new FileStream(Path.Combine(Root, "startup.lock"), FileMode.OpenOrCreate,
+                                               FileAccess.ReadWrite, FileShare.None)) {
+                int result = Start(args);
+                if (result != 0 && args.Length == 0) Pause();
+                return result;
+            }
+        } catch (Exception ex) {
+            Console.Error.WriteLine("启动失败：{0}", ex.Message);
+            if (args.Length == 0) Pause();
+            return 1;
+        }
+    }
+    static void Pause() {
+        if (Console.IsInputRedirected) return;
+        Console.WriteLine("按回车退出。");
+        Console.ReadLine();
+    }
+}

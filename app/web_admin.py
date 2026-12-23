@@ -1,0 +1,1116 @@
+"""LingoSpeak 工作台。Windows 发行版入口为 desktop.py。"""
+import os
+import io
+import re
+import sys
+import json
+import time
+import glob
+import ctypes
+import subprocess
+import threading
+from pathlib import Path
+from run_ledger import read_report
+import scrcpy_windows
+
+if os.name == "nt":
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace", line_buffering=True)
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+APP_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(os.environ.get("LINGO_DATA_DIR", APP_DIR)).resolve()
+LOGS_DIR = BASE_DIR / "logs"
+LOGS_DIR.mkdir(exist_ok=True)
+DEVICE_CONF = BASE_DIR / "lingo_web.json"
+PORT = int(os.environ.get("LINGO_WEB_PORT", "19292"))
+START_LOG_GLOB = "run_web_*.log"
+CONF_LOCK = threading.RLock()
+START_LOCK = threading.Lock()
+DEFAULT_TIMING = {"play": 300, "next": 300, "entry": 800}
+
+
+def valid_timing(value):
+    return (isinstance(value, dict) and value.keys() == DEFAULT_TIMING.keys()
+            and all(type(ms) is int and 0 <= ms <= 3000 for ms in value.values()))
+
+
+def playback_timing(conf):
+    value = conf.get("playback_ms")
+    return value if valid_timing(value) else DEFAULT_TIMING
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+OEM_CP = (f"cp{ctypes.windll.kernel32.GetConsoleOutputCP() or ctypes.windll.kernel32.GetOEMCP()}"
+          if os.name == "nt" else "utf-8")
+
+
+def run_cmd(args, timeout=20):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True,
+                           encoding=OEM_CP, errors="replace", timeout=timeout,
+                           cwd=str(BASE_DIR))
+        return ((r.stdout or "") + (r.stderr or "")).strip()
+    except Exception as e:
+        return f"__ERR__ {e}"
+
+
+# ---------------- adb ----------------
+def adb_row(line):
+    # mDNS can add a suffix such as " (2)" inside a wireless serial.
+    match = re.match(r"^(.+?\._adb-tls-connect\._tcp|\S+)\s+(\S+)(.*)$", line.strip())
+    if not match:
+        return None
+    serial, state, rest = match.groups()
+    model = re.search(r"\bmodel:(\S+)", rest)
+    model = model[1].replace("_", " ") if model else ""
+    return {"serial": serial, "state": state, "model": model,
+            "usb": ":" not in serial and not serial.endswith("._adb-tls-connect._tcp"),
+            "name": model or serial}
+
+
+def adb_devices():
+    out = run_cmd(["adb", "devices", "-l"])
+    if out.startswith("__ERR__"):
+        return {"error": out, "devices": []}
+    devs = []
+    for line in out.splitlines()[1:]:
+        line = line.strip()
+        if not line or line.startswith("List of") or line.startswith("*"):
+            # "* daemon not running..." 等提示行不是设备
+            continue
+        device = adb_row(line)
+        if device:
+            devs.append(device)
+    identities = {d["serial"]: read_device_identity(d["serial"])
+                  for d in devs if d["state"] == "device"}
+    with CONF_LOCK:
+        conf = load_conf()
+        for d in devs:
+            addr = d["serial"]
+            d["identity"] = identities.get(addr) or conf.get("device_identities", {}).get(addr) or addr
+        before = json.dumps(conf, sort_keys=True)
+        for addr, identity in identities.items():
+            if identity:
+                bind_device_identity(conf, addr, identity)
+        if json.dumps(conf, sort_keys=True) != before:
+            save_conf(conf)
+    return {"devices": devs, "remarks": conf.get("device_remarks", {})}
+
+
+def read_device_identity(addr):
+    for prop in ("ro.serialno", "ro.boot.serialno"):
+        value = run_cmd(["adb", "-s", addr, "shell", "getprop", prop], 5).strip()
+        if (re.fullmatch(r"[A-Za-z0-9_-]{4,128}", value)
+                and value.lower() not in {"unknown", "null", "none", "0123456789abcdef"}):
+            return value
+    return None
+
+
+def bind_device_identity(conf, addr, identity):
+    aliases = conf.setdefault("device_identities", {})
+    names = conf.setdefault("device_identity_remarks", {})
+    remarks = conf.setdefault("device_remarks", {})
+    previous = aliases.get(addr)
+    if identity not in names and previous in (None, identity) and addr in remarks:
+        names[identity] = remarks[addr]
+    aliases[addr] = identity
+    if names.get(identity):
+        remarks[addr] = names[identity]
+    else:
+        remarks.pop(addr, None)
+
+
+def update_device_remark(conf, addr, name):
+    aliases = conf.get("device_identities", {})
+    identity = aliases.get(addr)
+    targets = [addr]
+    if identity:
+        # An empty value is a tombstone: old aliases must not resurrect a cleared name.
+        conf.setdefault("device_identity_remarks", {})[identity] = name
+        targets = [a for a, i in aliases.items() if i == identity]
+    remarks = conf.setdefault("device_remarks", {})
+    for target in targets:
+        if name:
+            remarks[target] = name
+        else:
+            remarks.pop(target, None)
+
+
+def set_remark(addr, name):
+    if not isinstance(addr, str) or not addr.strip():
+        return {"ok": False, "error": "缺少设备地址"}
+    identity = read_device_identity(addr)
+    name = (name or "").strip()
+    with CONF_LOCK:
+        conf = load_conf()
+        if identity:
+            bind_device_identity(conf, addr, identity)
+        update_device_remark(conf, addr, name)
+        save_conf(conf)
+    return {"ok": True, "addr": addr, "name": name,
+            "remarks": conf["device_remarks"]}
+
+
+def daily_key(conf, addr):
+    if addr.startswith("hw:"):
+        return addr
+    identity = conf.get("device_identities", {}).get(addr)
+    return "hw:" + identity if identity else addr
+
+
+def migrate_daily_identities(conf):
+    for field in ("daily_devices", "daily_tried", "daily_retried", "daily_playback_started", "playback_devices"):
+        if field in conf:
+            conf[field] = list(dict.fromkeys(daily_key(conf, a) for a in conf[field] if a))
+    if "daily_deltas" in conf:
+        conf["daily_deltas"] = {daily_key(conf, a): v
+                                for a, v in conf["daily_deltas"].items()}
+
+
+def online_daily_address(conf, key, devices):
+    return next((d["serial"] for d in devices
+                 if d["state"] == "device" and daily_key(conf, d["serial"]) == key), None)
+
+
+def daily_view(conf, devices):
+    def address(key):
+        return (online_daily_address(conf, key, devices)
+                or next((a for a in conf.get("device_identities", {})
+                         if daily_key(conf, a) == key), key))
+    return {"daily_devices": [address(k) for k in conf.get("daily_devices", [])],
+            "daily_tried": [address(k) for k in conf.get("daily_tried", [])],
+            "daily_deltas": {address(k): v for k, v in conf.get("daily_deltas", {}).items()},
+            "daily_playback_results": {address(k): v for k, v in conf.get("daily_playback_results", {}).items()}}
+
+
+def connect_daily_device(key):
+    devices = adb_devices().get("devices", [])
+    conf = load_conf()
+    key = daily_key(conf, key)
+    addr = online_daily_address(conf, key, devices)
+    if addr and (not key.startswith("hw:") or read_device_identity(addr) == key[3:]):
+        return {"ok": True, "addr": addr}
+    candidates = [a for a in conf.get("device_identities", {})
+                  if daily_key(conf, a) == key] if key.startswith("hw:") else [key]
+    for candidate in reversed(candidates):
+        if not adb_connect(candidate).get("ok"):
+            continue
+        # A stale endpoint may now belong to another device; verify before starting a lesson.
+        if key.startswith("hw:") and read_device_identity(candidate) != key[3:]:
+            continue
+        return {"ok": True, "addr": candidate}
+    return {"ok": False, "error": "设备未在线，未找到匹配硬件身份的连接"}
+
+
+def set_daily_devices(devices):
+    if not isinstance(devices, list) or not all(isinstance(d, str) and d for d in devices):
+        return {"ok": False, "error": "定时设备列表无效"}
+    with CONF_LOCK:
+        conf = load_conf()
+        conf["daily_devices"] = list(dict.fromkeys(
+            daily_key(conf, d) for d in (devices or []) if d))
+        save_conf(conf)
+        saved = load_conf()
+    return {"ok": saved.get("daily_devices") == conf["daily_devices"],
+            "daily_devices": daily_view(saved, [])["daily_devices"]}
+
+
+def normalize_addr(addr):
+    addr = (addr or "").strip()
+    # 只给 IPv4（无端口）补 :5555；USB 序列号不是主机名，不能补
+    if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", addr):
+        addr += ":5555"
+    return addr
+
+
+def adb_connect(addr):
+    addr = normalize_addr(addr)
+    if not addr:
+        return {"ok": False, "error": "缺少设备地址"}
+    if ":" not in addr:
+        # USB and auto-discovered mDNS addresses are already registered with ADB.
+        rows = (adb_row(line) for line in run_cmd(["adb", "devices"], 15).splitlines())
+        online = any(row and row["serial"] == addr and row["state"] == "device" for row in rows)
+        return {"ok": online, "addr": addr,
+                "output": "设备在线" if online else "设备不在线，请检查连接与调试授权"}
+    out = run_cmd(["adb", "connect", addr], 25)
+    ok = ("connected" in out.lower() and "cannot" not in out.lower()
+          and "failed" not in out.lower()) or "already connected" in out.lower()
+    return {"ok": ok, "addr": addr, "output": out}
+
+
+def adb_pair(addr, code):
+    addr = (addr or "").strip()
+    code = (code or "").strip()
+    if not addr or not code:
+        return {"ok": False, "error": "需要 IP:端口 和 配对码"}
+    out = run_cmd(["adb", "pair", addr, code], 25)
+    ok = "successfully paired" in out.lower()
+    return {"ok": ok, "addr": addr, "output": out}
+
+
+def adb_disconnect(addr):
+    addr = normalize_addr(addr)
+    out = run_cmd(["adb", "disconnect", addr] if addr else ["adb", "disconnect"], 25)
+    return {"ok": True, "addr": addr, "output": out}
+
+
+# ---------------- 设备配置 ----------------
+def load_conf():
+    with CONF_LOCK:
+        try:
+            conf = json.loads(DEVICE_CONF.read_text(encoding="utf-8"))
+            migrate_daily_identities(conf)
+            return conf
+        except Exception:
+            return {}
+
+
+def save_conf(patch):
+    with CONF_LOCK:
+        conf = {**load_conf(), **patch}
+        migrate_daily_identities(conf)
+        try:
+            temp = DEVICE_CONF.with_suffix(".json.tmp")
+            temp.write_text(json.dumps(conf, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(temp, DEVICE_CONF)
+        except Exception as e:
+            log(f"保存配置失败: {e}")
+        return conf
+
+
+# ---------------- 网页偏好 ----------------
+def console_preferences(conf):
+    return {
+        "mode": conf.get("view_mode", conf.get("run_mode", "reading")),
+        "multiple": [key.removeprefix("hw:") for key in conf["playback_devices"]]
+                    if "playback_devices" in conf else None,
+        "target_xp": conf.get("playback_target_xp"),
+        "reset_once": conf.get("reset_once", False),
+        "theme": conf.get("theme", "dark"),
+        "log_filter": conf.get("log_filter", "summary"),
+        "log_auto": conf.get("log_auto", True),
+    }
+
+
+def save_preferences(body):
+    """Merge only the edited controls so separate browsers can edit independently."""
+    enums = {"mode": ("reading", "playback_forever"), "theme": ("light", "dark"),
+             "log_filter": ("all", "summary", "errors")}
+    patch = {}
+    if not isinstance(body, dict) or not body:
+        return {"ok": False, "error": "缺少设置"}
+    with CONF_LOCK:
+        conf = load_conf()
+        for key, value in body.items():
+            if key in enums and value in enums[key]:
+                patch["view_mode" if key == "mode" else key] = value
+            elif key in ("reset_once", "log_auto") and type(value) is bool:
+                patch[key] = value
+            elif key == "target_xp" and (value is None or
+                                         type(value) is int and 0 < value < 2**53):
+                patch["playback_target_xp"] = value
+            elif (key == "multiple" and isinstance(value, list) and len(value) <= 16
+                  and all(isinstance(v, str) and 0 < len(v) <= 256 for v in value)):
+                patch["playback_devices"] = list(dict.fromkeys(daily_key(conf, v) for v in value))
+            elif (key == "device" and isinstance(value, str) and value
+                  and value in conf.get("device_identities", {})):
+                patch["device"] = value
+            else:
+                return {"ok": False, "error": "设置无效，请刷新设备或检查输入"}
+        save_conf(patch)
+        saved = load_conf()
+        ok = all(k in saved and saved[k] == v for k, v in patch.items())
+        return {"ok": ok, "preferences": console_preferences(saved)}
+
+
+# ---------------- test.py 进程 ----------------
+def lingo_processes():
+    if os.environ.get("LINGO_DATA_DIR"):
+        from desktop import workers
+        return workers()
+    out = run_cmd(["wmic", "process", "where",
+                   "name like 'python%%' and (commandline like '%%test.py%%' or commandline like '%%playback_runner.py%%')",
+                   "get", "processid,commandline", "/format:list"], 25)
+    rows, command = [], ""
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("CommandLine="):
+            command = line[12:]
+        elif line.startswith("ProcessId=") and line[10:].isdigit():
+            rows.append({"pid": line[10:], "command": command})
+    return rows
+
+
+def lingo_pids():
+    rows = lingo_processes()
+    return [r['pid'] for r in rows], '\n'.join(r['command'] for r in rows)
+
+
+def active_tasks(processes=None, conf=None):
+    processes = lingo_processes() if processes is None else processes
+    rows = {r['pid']: r['command'] for r in processes}
+    conf = load_conf() if conf is None else conf
+    return [t for t in conf.get('managed_tasks', [])
+            if str(t['pid']) in rows and t['run_token'] in rows[str(t['pid'])]]
+
+
+def stop_forever_tasks():
+    for row in lingo_processes():
+        if 'playback_runner.py' in row['command'] and '--forever' in row['command']:
+            run_cmd(['taskkill', '/F', '/PID', row['pid']], 15)
+
+
+def _safe_tag(s):
+    """清洗成文件名安全片段（保留中文/字母数字/点横杠），最长 32 字符。"""
+    return (re.sub(r"[^\w\u4e00-\u9fff.-]+", "-", str(s or "").strip(),
+                   flags=re.UNICODE).strip("-.") or "")[:32] or None
+
+
+def device_tag(addr):
+    """日志文件名用的设备标签：备注名 + 市售名（REDMI/Galaxy 等）> 型号 > serial；
+    名称缓存进 device_models，设备离线时仍能沿用上次标签。"""
+    conf = load_conf()
+    models = dict(conf.get("device_models") or {})
+    info = dict(models.get(addr) or {})
+    if not info.get("label"):
+        out = run_cmd(["adb", "-s", addr, "shell", "getprop",
+                       "ro.product.marketname"], 10).strip()
+        if (out and not out.startswith(("adb.exe", "__ERR__"))
+                and "not found" not in out):
+            info["label"] = out
+        else:  # 有些设备的 marketname 为空，退回 adb 列表里的型号
+            found = next((d for d in adb_devices().get("devices", [])
+                          if d.get("serial") == addr), None)
+            if found and found.get("model"):
+                info["label"] = found["model"].strip()
+        if info.get("label"):
+            models[addr] = info
+            save_conf({"device_models": models})
+    remark = (conf.get("device_remarks") or {}).get(addr) or ""
+    return (_safe_tag("-".join([p for p in (remark, info.get("label")) if p]))
+            or _safe_tag(addr) or addr)
+
+
+def log_dev_info(name):
+    """从日志文件名反查设备，返回 {name, tag, serial, label, remark}。"""
+    out = {"name": name, "tag": None, "serial": None, "label": None, "remark": None}
+    m = re.match(r"run_web_(.+)_\d{4}_\d{4}(?:\.|$)", name or "")
+    if not m:
+        return out
+    tag = m.group(1)
+    out["tag"] = tag
+    conf = load_conf()
+    models = conf.get("device_models") or {}
+    remarks = conf.get("device_remarks") or {}
+    serial = next((s for s, v in models.items()
+                   if _safe_tag("-".join([p for p in (remarks.get(s) or "",
+                                                      (v or {}).get("label") or "") if p])) == tag
+                   or _safe_tag((v or {}).get("label") or "") == tag
+                   or _safe_tag(s) == tag or s == tag), None)
+    out["serial"] = serial
+    if serial:
+        out["label"] = _safe_tag((models.get(serial) or {}).get("label"))
+        out["remark"] = remarks.get(serial)
+    elif ":" in tag or re.fullmatch(r"[0-9a-f]{6,}", tag or ""):
+        out["serial"] = tag
+    return out
+
+
+def start_lingo(device=None, reset_daily=False, device_wait=None, mode="reading", target_xp=None,
+                daily_key=None):
+    with START_LOCK:
+        return _start_lingo(device, reset_daily, device_wait, mode, target_xp, daily_key)
+
+
+def _start_lingo(device=None, reset_daily=False, device_wait=None, mode="reading", target_xp=None,
+                 daily_key=None):
+    if mode not in ("reading", "playback", "playback_forever"):
+        return {"ok": False, "error": "未知运行模式"}
+    if target_xp not in (None, ""):
+        try:
+            if isinstance(target_xp, bool) or not re.fullmatch(r"[0-9]+", str(target_xp)):
+                raise ValueError()
+            target_xp = int(target_xp)
+            if target_xp <= 0:
+                raise ValueError()
+        except (ValueError, TypeError):
+            return {"ok": False, "error": "目标经验须为正整数或留空"}
+    else:
+        target_xp = None
+    addr = normalize_addr(device or load_conf().get("device") or "")
+    if not addr:
+        return {"ok": False, "error": "请先选择设备"}
+    rows = lingo_processes()
+    tasks = active_tasks()
+    identity = read_device_identity(addr) or addr
+    if rows:
+        known = {str(t['pid']) for t in tasks}
+        if mode != 'playback_forever' or any(r['pid'] not in known for r in rows):
+            return {"ok": False, "error": "有读课或未受管任务运行，请待其结束"}
+        if any(t['mode'] != 'playback_forever' or t['identity'] == identity for t in tasks):
+            return {"ok": False, "error": "设备已占用，或存在非并行任务"}
+    run_token = str(time.time_ns())
+    logname = f"run_web_{device_tag(addr)}_{time.strftime('%m%d_%H%M')}.{run_token}.log"
+    logpath = LOGS_DIR / logname
+    env = {**os.environ, "LINGO_DEVICE": addr, "PYTHONUTF8": "1",
+           "LINGO_FORCE_LANDSCAPE":
+               "1" if load_conf().get("force_landscape", True) else "0",
+           "LINGO_RESET_DAILY": "1" if reset_daily else "0",
+           "LINGO_FARM": "1" if load_conf().get("farm_mode", False) else "0"}
+    if device_wait is not None:
+        env["LINGO_DEVICE_WAIT"] = str(int(device_wait))
+    env.pop("WECOM_USER_ID", None)
+    env["LINGO_RUN_TOKEN"] = run_token
+    command = [sys.executable, "-B", "-X", "utf8", str(APP_DIR / "test.py"), "--run-token", run_token]
+    output = None
+    if mode in ("playback", "playback_forever"):
+        output = str(BASE_DIR / "playback" / ("web_" + str(time.time_ns())))
+        command = [sys.executable, "-B", "-X", "utf8", str(APP_DIR / "playback/playback_runner.py"),
+                   "--serial", addr, "--rounds", "1", "--output", output,
+                   "--run-token", run_token]
+        command += ["--live-timing", "--schedule-config", str(DEVICE_CONF)]
+        if mode == "playback_forever":
+            command += ["--forever"]
+            if target_xp is not None:
+                command += ["--target-xp", str(target_xp)]
+    fout = open(logpath, "w", encoding="utf-8", errors="replace")
+    DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    proc = subprocess.Popen(
+        command,
+        cwd=str(BASE_DIR), stdout=fout, stderr=subprocess.STDOUT,
+        env=env, creationflags=DETACHED if os.name == "nt" else 0,
+        close_fds=True,
+    )
+    fout.close()
+    tasks.append({'pid': proc.pid, 'device': addr, 'identity': identity, 'mode': mode,
+                  'target_xp': target_xp, 'farm': env["LINGO_FARM"] == "1",
+                  'landscape': env["LINGO_FORCE_LANDSCAPE"] == "1",
+                  'run_token': run_token, 'log': logname, 'output': output,
+                  'daily_key': daily_key})
+    update = {"managed_tasks": tasks, "last_start": time.strftime("%Y-%m-%d %H:%M:%S"),
+              "log": logname, "run_mode": mode, "playback_output": output}
+    if not load_conf().get("device") or (mode == "reading" and not daily_key):
+        update["device"] = addr
+    if reset_daily and mode == "reading":
+        update["reset_once"] = False
+    conf = save_conf(update)
+    return {"ok": True, "device": addr, "log": logname, "started_ts": int(time.time()),
+            "conf": conf, "output": output, "reset_applied": bool(reset_daily)}
+
+
+def stop_lingo(device=None):
+    if device:
+        pids = [str(t['pid']) for t in active_tasks() if t['device'] == device]
+    else:
+        pids, _ = lingo_pids()
+    if not pids:
+        return {"ok": True, "stopped": [], "message": "当前未在运行"}
+    outs = []
+    for p in pids:
+        outs.append(run_cmd(["taskkill", "/F", "/PID", p], 15))
+    return {"ok": True, "stopped": pids, "output": outs}
+
+
+# ---------------- 每日定时读课 ----------------
+DAILY_DEFAULT_TIME = "07:30"
+
+
+def set_daily(enabled, daily_time=None):
+    patch = {"daily_enabled": bool(enabled)}
+    if daily_time and re.match(r"^\d{2}:\d{2}$", daily_time):
+        patch["daily_time"] = daily_time
+    conf = save_conf(patch)
+    return {"ok": True, "daily_enabled": conf.get("daily_enabled", False),
+            "daily_time": conf.get("daily_time", DAILY_DEFAULT_TIME)}
+
+
+def wait_lingo_done(max_wait=12 * 3600, exclude_forever=False):
+    t0 = time.time()
+    while time.time() - t0 < max_wait:
+        time.sleep(20)
+        rows = lingo_processes()
+        if exclude_forever:
+            rows = [r for r in rows if '--forever' not in r['command']]
+        if not rows:
+            return True
+    return False
+
+
+def read_score_delta(since_ts):
+    """读 BASE_DIR/score_history.json 中 since_ts 之后最近一条运行记录的经验值变化。
+    条目格式由 test.py 写入：started 时间 + xp_before/xp_after/xp_gained；
+    读不到/无新条目返回 None。"""
+    try:
+        history = json.loads((BASE_DIR / "score_history.json").read_text(encoding="utf-8"))
+        if not isinstance(history, list):
+            return None
+        latest, latest_dt = None, None
+        for e in history:
+            s = e.get("started") if isinstance(e, dict) else None
+            if not s:
+                continue
+            try:
+                dt = time.mktime(time.strptime(s, "%Y-%m-%d %H:%M:%S"))
+            except ValueError:
+                continue
+            if dt >= since_ts - 120 and (latest_dt is None or dt >= latest_dt):
+                latest, latest_dt = e, dt
+        if not latest or "xp_gained" not in latest:
+            return None
+        return {"xp_gained": latest.get("xp_gained"),
+                "xp_before": latest.get("xp_before"),
+                "xp_after": latest.get("xp_after"),
+                "stop_reason": latest.get("stop_reason")}
+    except Exception:
+        return None
+
+
+STOP_REASON_TEXT = {
+    "idle_rounds": "连续无评分熔断",
+    "round_cap": "轮数上限",
+    "quota_full": "额度用尽",
+    "speaker_offline": "扬声器离线",
+    "user_terminated": "手动终止",
+    "process_died": "进程异常终止",
+    "device_gone": "设备失联",
+    "quota_before_start": "启动时额度已用尽",
+    "not_logged_in": "企微未登录",
+}
+
+
+def record_daily_delta(addr, since_ts):
+    """读本次运行的分数变化并写入 daily_deltas；返回 delta（可能为 None）。"""
+    delta = None
+    for _ in range(6):
+        delta = read_score_delta(since_ts)
+        if delta:
+            break
+        time.sleep(10)
+    deltas = dict(load_conf().get("daily_deltas") or {})
+    if delta:
+        deltas[addr] = delta
+    else:
+        # 无运行记录：多半是额度已尽（test.py 在读到 XP 前就退出），否则视为进程异常终止
+        cnt = 0
+        today = time.strftime("%Y-%m-%d")
+        try:
+            for p in BASE_DIR.glob("daily_ai_score_state*.json"):
+                try:
+                    st = json.loads(p.read_text(encoding="utf-8"))
+                    if st.get("date") == today and int(st.get("count", 0)) >= 100:
+                        cnt = 100; break
+                except Exception:
+                    pass
+        except Exception:
+            cnt = -1
+        deltas[addr] = {"xp_gained": None,
+                        "stop_reason": "quota_before_start" if cnt >= 100 else "process_died"}
+    save_conf({"daily_deltas": deltas})
+    if delta and delta.get("xp_gained"):
+        log(f"🏅 {addr} 今日分数变化: {delta['xp_before']} → "
+            f"{delta['xp_after']}（{'+' if (delta['xp_gained'] or 0) >= 0 else ''}{delta['xp_gained']}）")
+    else:
+        rs = (delta or {}).get("stop_reason") or (deltas[addr] or {}).get("stop_reason")
+        log(f"🏅 {addr} 未正常加分: {STOP_REASON_TEXT.get(rs, rs or '未知原因')}"
+            + (f"（+{delta['xp_gained']}）" if delta and delta.get("xp_gained") is not None else ""))
+    return delta or deltas[addr]
+
+
+def playback_task_keys(conf, devices, live=None):
+    """今日待处理刷分的设备：未启动过的，以及刷分进程仍在线的（在线用于回收结束结果）。"""
+    if live is None:
+        live = {t.get("daily_key") for t in active_tasks() if t.get("daily_key")}
+    started = conf.get("daily_playback_started") or []
+    return [d for d in devices if d not in started or d in live]
+
+
+def playback_result(output_dir):
+    """从 forever 运行的 events.jsonl 汇总题数、加分与结束原因。"""
+    try:
+        events = [json.loads(line) for line in
+                  (Path(output_dir) / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    except (OSError, ValueError):
+        return None
+    plays = [e for e in events if e["kind"] == "play"]
+    stop = next((e for e in reversed(events) if e["kind"] in ("stop", "error")), None)
+    reason = (stop or {}).get("reason") or (stop or {}).get("error") or "进程已结束"
+    gained = (stop or {}).get("gained")
+    if gained is None:
+        gained = sum(e.get("gained", 0) for e in plays)
+    return {"running": False, "plays": len(plays), "gained": gained, "reason": reason}
+
+
+def reclaim_playback_results():
+    """已结束（让路/达标/异常）的无限刷分进程：从事件文件写回最终结果。"""
+    live = {t.get("daily_key") for t in active_tasks() if t.get("daily_key")}
+    with CONF_LOCK:
+        conf = load_conf()
+        results = dict(conf.get("daily_playback_results") or {})
+        changed = False
+        for key in conf.get("daily_playback_started") or []:
+            res = results.get(key)
+            if key in live or not res or not res.get("running"):
+                continue
+            finished = playback_result(res.get("output")) if res.get("output") else None
+            results[key] = finished or {"running": False, "reason": "进程已结束"}
+            changed = True
+            log(f"🏁 每日无限刷分结束 {key}: {results[key]}")
+        if changed:
+            save_conf({"daily_playback_results": results})
+
+
+def run_daily_playback(devices):
+    """读课全部完成后，多台设备同时启动无限刷分。
+
+    每台 runner 自带「次日定时读课前 30 秒让路」，因此这里不等待进程退出；
+    次日到点时调度器另有 stop_forever_tasks 兜底强停。"""
+    conf = load_conf()
+    if not conf.get("daily_enabled") or not conf.get("daily_playback", True):
+        return
+    # 先回收已结束进程的结果（即使无待启动设备也要做）
+    reclaim_playback_results()
+    live = {t.get("daily_key") for t in active_tasks() if t.get("daily_key")}
+    pending = [k for k in playback_task_keys(conf, devices, live) if k not in live]
+    # 只等非 forever 进程（读课等）结束；已在跑的 forever 不阻塞其它设备启动
+    if pending and not wait_lingo_done(exclude_forever=True):
+        return
+    for key in pending:
+        conf = load_conf()
+        if not conf.get("daily_enabled") or not conf.get("daily_playback", True):
+            return
+        connection = connect_daily_device(key)
+        result = (start_lingo(device=connection["addr"], mode="playback_forever", daily_key=key)
+                  if connection.get("ok") else connection)
+        with CONF_LOCK:
+            conf = load_conf()
+            started = list(dict.fromkeys((conf.get("daily_playback_started") or []) + [key]))
+            results = dict(conf.get("daily_playback_results") or {})
+            if result.get("ok"):
+                results[key] = {"running": True, "output": result.get("output")}
+                log(f"🎵 每日无限刷分已启动: {key}")
+            else:
+                results[key] = {"running": False, "reason": result.get("error", "启动失败")}
+                log(f"⚠️ 每日无限刷分启动失败({key}): {result.get('error')}")
+            save_conf({"daily_playback_started": started, "daily_playback_results": results})
+
+
+def daily_scheduler_loop():
+    """到点自动开始读课；当天已触发过则不再触发。
+    勾选了设备（≥1台）：按 daily_devices 顺序逐台刷完（等上一进程结束再开下一台，
+    到点时若有任务在跑则等它结束后继续队列）；后台重启后按 daily_tried 续跑剩余设备。
+    跑完稳定在线的设备后，今天掉线被跳过的设备进入等待重试队列（每台等 5 分钟再试）。
+    未勾选时维持旧行为（跑当前锁定设备，运行中则跳过）。"""
+    while True:
+        time.sleep(20)
+        try:
+            conf = load_conf()
+            if not conf.get("daily_enabled"):
+                continue
+            daily_time = conf.get("daily_time") or DAILY_DEFAULT_TIME
+            today = time.strftime("%Y-%m-%d")
+            if time.strftime("%H:%M") < daily_time:
+                continue
+            if conf.get("daily_last_fired") != today:
+                stop_forever_tasks()
+            adb_devices()
+            conf = load_conf()
+            devices = [d for d in (conf.get("daily_devices") or []) if d]
+            if not devices:
+                if conf.get("daily_last_fired") == today:
+                    run_daily_playback(conf.get("daily_tried", []))
+                    continue
+                save_conf({"daily_last_fired": today})
+                pids, _ = lingo_pids()
+                if pids:
+                    log(f"⏰ 每日定时 {daily_time}：读课已在运行，跳过")
+                    continue
+                connection = connect_daily_device(conf.get("device") or "")
+                r = start_lingo(device=connection["addr"]) if connection.get("ok") else connection
+                log(f"⏰ 每日定时读课已自动启动: {r.get('device') or r.get('error')}"
+                    if r.get("ok") else f"⚠️ 每日定时读课启动失败: {r.get('error')}")
+                if r.get("ok") and wait_lingo_done():
+                    key = daily_key(load_conf(), connection["addr"])
+                    save_conf({"daily_tried": [key], "daily_playback_started": [], "daily_playback_results": {}})
+                    run_daily_playback([key])
+                continue
+            tried = [d for d in (conf.get("daily_tried") or []) if d]
+            if conf.get("daily_last_fired") == today and all(d in tried for d in devices):
+                run_daily_playback(devices)
+                continue
+            if conf.get("daily_last_fired") != today:
+                save_conf({"daily_last_fired": today, "daily_tried": [], "daily_deltas": {}, "daily_retried": [], "daily_playback_started": [], "daily_playback_results": {}})
+            retried = set(load_conf().get("daily_retried") or [])
+            skipped = set()
+            idx = 0
+            while idx < len(devices):
+                if not load_conf().get("daily_enabled"):
+                    break
+                addr = devices[idx]
+                tried = [d for d in (load_conf().get("daily_tried") or []) if d]
+                if addr in tried or addr in skipped:
+                    idx += 1
+                    continue
+                pids, _ = lingo_pids()
+                if pids:
+                    log(f"⏰ 每日定时：读课运行中，等其结束后再刷 {addr}")
+                    wait_lingo_done()
+                    continue
+                connection = connect_daily_device(addr)
+                if not connection.get("ok"):
+                    log(f"⚠️ 每日定时：{addr} 连接失败，暂记跳过，稳定设备跑完后再等待重试")
+                    skipped.add(addr)
+                    idx += 1
+                    continue
+                r = start_lingo(device=connection["addr"], daily_key=addr)
+                if r.get("ok"):
+                    log(f"⏰ 每日定时读课已自动启动: {addr}")
+                    wait_lingo_done()
+                    delta = record_daily_delta(addr, r.get("started_ts") or int(time.time()))
+                    if delta and delta.get("stop_reason") in ("device_gone", "process_died"):
+                        skipped.add(addr)  # 掉线中止：不进 tried，留给末尾等待重试
+                    else:
+                        save_conf({"daily_tried": tried + [addr]})
+                else:
+                    log(f"⚠️ 每日定时读课启动失败({addr}): {r.get('error')}")
+                    save_conf({"daily_tried": tried + [addr]})
+                idx += 1
+            # 稳定在线设备已跑完；掉线设备进入等待重试：每台等 5 分钟再试一次
+            while load_conf().get("daily_enabled"):
+                tried = [d for d in (load_conf().get("daily_tried") or []) if d]
+                pend = [d for d in devices if d not in tried and d not in retried]
+                if not pend:
+                    break
+                addr = pend[0]
+                log(f"⏳ 等待重试掉线设备 {addr}（5 分钟后检查）...")
+                time.sleep(300)
+                if not load_conf().get("daily_enabled"):
+                    break
+                retried.add(addr)
+                save_conf({"daily_retried": sorted(retried)})
+                connection = connect_daily_device(addr)
+                if not connection.get("ok"):
+                    log(f"⚠️ {addr} 5 分钟后仍连接失败，今天跳过")
+                    save_conf({"daily_tried": tried + [addr]})
+                    continue
+                r = start_lingo(device=connection["addr"], device_wait=300, daily_key=addr)
+                if not r.get("ok"):
+                    log(f"⚠️ 等待重试启动失败({addr}): {r.get('error')}")
+                    save_conf({"daily_tried": tried + [addr]})
+                    continue
+                log(f"⏰ 等待重试已启动: {addr}")
+                wait_lingo_done()
+                record_daily_delta(addr, r.get("started_ts") or int(time.time()))
+                save_conf({"daily_tried": [d for d in (load_conf().get("daily_tried") or []) if d != addr] + [addr]})
+            run_daily_playback(devices)
+        except Exception as e:
+            log(f"⚠️ 每日调度异常: {e}")
+
+
+# ---------------- scrcpy 投屏 ----------------
+CAST_LOCK = threading.Lock()
+
+
+def cast_sessions():
+    return scrcpy_windows.sessions(load_conf().get("device_identities", {}), run_cmd)
+
+
+def arrange_casts(active):
+    scrcpy_windows.arrange(active)
+    if os.name == "nt":
+        labels = {k: _safe_tag(v) for k, v in load_conf().get("device_identity_remarks", {}).items()}
+        scrcpy_windows.label_windows(active, labels)
+
+
+def scrcpy_status():
+    try:
+        active = cast_sessions()
+        return {"running": bool(active), "pids": [str(w["pid"]) for w in active],
+                "windows": [{k: w[k] for k in ("serial", "identity", "pid")} for w in active]}
+    except (OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def scrcpy_control(action, body):
+    if not isinstance(body, dict):
+        return {"ok": False, "error": "投屏参数无效"}
+    with CAST_LOCK:
+        try:
+            active = cast_sessions()
+            if action == "arrange":
+                arrange_casts(active)
+                return {"ok": True, "message": f"已排列 {len(active)} 个窗口"}
+            conf = load_conf()
+            serial = body.get("device", conf.get("device"))
+            if not isinstance(serial, str) or not serial:
+                return {"ok": False, "error": "未选定设备"}
+            expected = body.get("identity") or conf.get("device_identities", {}).get(serial, serial)
+            if action == "stop":
+                selected = [w for w in active if w["identity"] == expected]
+                for window in selected:
+                    scrcpy_windows.close(window)
+                return {"ok": True, "message": "已关闭投屏" if selected else "投屏已关闭"}
+            if action != "start":
+                return {"ok": False, "error": "未知投屏操作"}
+            devices = adb_devices()["devices"]
+            device = next((d for d in devices if d["serial"] == serial and d["state"] == "device"), None)
+            if not device:
+                return {"ok": False, "error": "设备已离线，请刷新设备"}
+            identity = read_device_identity(serial)
+            if not identity or identity != device["identity"] or (body.get("identity") and identity != expected):
+                return {"ok": False, "error": "无法确认设备身份，请刷新设备"}
+            if any(w["identity"] == identity for w in active):
+                return {"ok": True, "message": "此设备已在投屏"}
+            label = _safe_tag(conf.get("device_remarks", {}).get(serial) or device["model"]) or identity
+            scrcpy_windows.start(serial, identity, label, BASE_DIR)
+            active = cast_sessions()
+            if not any(w["identity"] == identity for w in active):
+                return {"ok": False, "error": f"投屏窗口已退出，请查看 logs/scrcpy.{identity}.out.log"}
+            if len(active) > 1:
+                arrange_casts(active)
+            return {"ok": True, "device": serial, "message": "已启动投屏"}
+        except (OSError, RuntimeError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+# ---------------- 日志 ----------------
+GPU_CACHE = {"ts": 0, "data": None}
+
+
+def gpu_status(refresh=False):
+    """跑 gpu_probe.py 子进程检测 ORT DML 可用性与 OCR 真实 GPU 推理（10 分钟缓存）。"""
+    import time as _t
+    if GPU_CACHE["data"] is not None and not refresh and _t.time() - GPU_CACHE["ts"] < 600:
+        return GPU_CACHE["data"]
+    out = run_cmd([sys.executable, "-B", "-X", "utf8", APP_DIR / "gpu_probe.py"], 120)
+    try:
+        data = json.loads(out.splitlines()[-1])
+    except Exception:
+        data = {"error": out[:300]}
+    prov = data.get("providers") or []
+    probe = data.get("probe") or {}
+    attached = probe.get("attached") or []
+    gpu_ep = probe.get("gpu_ep") or ("DmlExecutionProvider"
+                                     if "DmlExecutionProvider" in prov
+                                     else None)
+    data["gpu_ok"] = (bool(gpu_ep) and gpu_ep in attached
+                      and probe.get("infer") is True)
+    data["gpu_ep_name"] = ("DirectML" if gpu_ep == "DmlExecutionProvider"
+                           else "CUDA" if gpu_ep == "CUDAExecutionProvider"
+                           else None)
+    GPU_CACHE.update(ts=_t.time(), data=data)
+    return data
+
+
+def list_logs(limit=6):
+    files = sorted(glob.glob(str(LOGS_DIR / "run_*.log")),
+                   key=os.path.getmtime, reverse=True)[:limit]
+    return [Path(f).name for f in files]
+
+
+def tail_log(name=None, n=150):
+    names = list_logs()
+    if not names:
+        return {"name": None, "lines": []}
+    if name not in names:
+        name = names[0]
+    path = LOGS_DIR / name
+    if not path.exists():
+        path = BASE_DIR / name
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - n * 400))
+            data = f.read().decode("utf-8", errors="replace")
+        lines = data.splitlines()
+        return {"name": name, "dev": log_dev_info(name), "lines": lines[-n:]}
+    except Exception as e:
+        return {"name": name, "lines": [], "error": str(e)}
+
+
+# ---------------- HTTP ----------------
+def build_page():
+    """Serve the local assets together, including through the existing reverse proxy."""
+    web = APP_DIR / "web"
+    page = (web / "console.html").read_text(encoding="utf-8")
+    for name in ("console.css", "sky.svg", "console.js"):
+        page = page.replace(f"<!-- {name} -->", (web / name).read_text(encoding="utf-8"))
+    return page
+
+
+PAGE = build_page()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path in ("/", "/index.html"):
+            data = PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif u.path == "/api/devices":
+            self._json(adb_devices())
+        elif u.path == "/api/status":
+            adb = adb_devices()
+            online = adb.get("devices", [])
+            rows = lingo_processes()
+            pids = [r["pid"] for r in rows]
+            cmdline = "\n".join(r["command"] for r in rows)
+            conf = load_conf()
+            schedule = daily_view(conf, online)
+            tasks = active_tasks(rows, conf)
+            device = conf.get("device")
+            if device and not any(d["state"] == "device" and d["serial"] == device for d in online):
+                device = online_daily_address(conf, daily_key(conf, device), online) or device
+            mode = conf.get("run_mode", "reading")
+            if rows:
+                mode = "playback_forever" if "--forever" in cmdline else "reading"
+            if tasks:
+                mode = tasks[0]["mode"]
+            self._json({"running": bool(pids), "pids": pids, "tasks": tasks,
+                        "preferences": console_preferences(conf),
+                        "devices": online, "remarks": adb.get("remarks", {}), "adb_error": adb.get("error"),
+                        "device": device, "log": conf.get("log"),
+                        "force_landscape": conf.get("force_landscape", True),
+                        "farm_mode": bool(conf.get("farm_mode", False)),
+                        "daily_playback": conf.get("daily_playback", True),
+                        "playback_ms": playback_timing(conf),
+                        "run_mode": mode,
+                        "daily_playback_results": schedule["daily_playback_results"],
+                        "daily_enabled": bool(conf.get("daily_enabled", False)),
+                        "daily_time": conf.get("daily_time", DAILY_DEFAULT_TIME),
+                        "daily_last_fired": conf.get("daily_last_fired"),
+                        "daily_devices": schedule["daily_devices"],
+                        "daily_tried": schedule["daily_tried"],
+                        "daily_deltas": schedule["daily_deltas"],
+                        "today": time.strftime("%Y-%m-%d"),
+                        "device_names": conf.get("device_models", {}),
+                        "cmdline": cmdline[:160]})
+        elif u.path == "/api/statistics":
+            report = read_report(BASE_DIR)
+            for user in report['users'].values():
+                for run in user['runs']:
+                    run.pop('observations', None)
+            self._json(report)
+        elif u.path == "/api/gpu":
+            self._json(gpu_status(refresh=(q.get("refresh") or ["0"])[0] == "1"))
+        elif u.path == "/api/scrcpy":
+            self._json(scrcpy_status())
+        elif u.path == "/api/logs":
+            names = list_logs()
+            self._json({"names": names,
+                        "devs": {n: log_dev_info(n) for n in names}})
+        elif u.path == "/api/log":
+            n = max(1, min(2000, int((q.get("n") or ["150"])[0])))
+            self._json(tail_log((q.get("name") or [None])[0], n))
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        body = self._read_body()
+        if u.path == "/api/preferences":
+            self._json(save_preferences(body))
+        elif u.path == "/api/connect":
+            r = adb_connect(body.get("addr"))
+            if r.get("ok") and body.get("remember", True):
+                save_conf({"device": r["addr"]})
+                # 连上即视为选定设备：若任务在跑，提示需重启才换机
+            self._json(r)
+        elif u.path == "/api/pair":
+            self._json(adb_pair(body.get("addr"), body.get("code")))
+        elif u.path == "/api/disconnect":
+            self._json(adb_disconnect(body.get("addr")))
+        elif u.path == "/api/start":
+            devices = body.get('devices')
+            if devices is not None:
+                if body.get('mode') != 'playback_forever' or not isinstance(devices, list) or not devices or len(devices) > 16 or not all(isinstance(d, str) and d for d in devices):
+                    self._json({'ok': False, 'error': '请选择1到16台设备'})
+                    return
+                results = [{"device": d, **start_lingo(d, mode='playback_forever', target_xp=body.get('target_xp'))} for d in dict.fromkeys(devices)]
+                self._json({'ok': all(r['ok'] for r in results), 'results': results})
+            else:
+                self._json(start_lingo(body.get("device"), bool(body.get("reset")), mode=body.get("mode", "reading"), target_xp=body.get("target_xp")))
+        elif u.path == "/api/stop":
+            self._json(stop_lingo(body.get("device")))
+        elif u.path in ("/api/scrcpy/start", "/api/scrcpy/stop", "/api/scrcpy/arrange"):
+            self._json(scrcpy_control(u.path.rsplit("/", 1)[1], body))
+        elif u.path == "/api/force_landscape":
+            conf = save_conf({"force_landscape": bool(body.get("on"))})
+            self._json({"ok": True, "force_landscape":
+                        conf.get("force_landscape", True)})
+        elif u.path == "/api/daily":
+            self._json(set_daily(body.get("on"), body.get("time")))
+        elif u.path == "/api/daily_playback":
+            conf = save_conf({"daily_playback": bool(body.get("on"))})
+            self._json({"ok": True, "daily_playback": conf["daily_playback"]})
+        elif u.path == "/api/playback_timing":
+            if not valid_timing(body):
+                self._json({"ok": False, "error": "三项间隔须为 0–3000 毫秒的整数"})
+                return
+            with CONF_LOCK:
+                save_conf({"playback_ms": body})
+                saved = load_conf().get("playback_ms")
+            self._json({"ok": saved == body, "playback_ms": saved})
+        elif u.path == "/api/daily_devices":
+            self._json(set_daily_devices(body.get("devices")))
+        elif u.path == "/api/remark":
+            self._json(set_remark(body.get("addr"), body.get("name")))
+        elif u.path == "/api/farm":
+            conf = save_conf({"farm_mode": bool(body.get("on"))})
+            farm = bool(conf.get("farm_mode", False))
+            try:
+                (BASE_DIR / "mode_config.json").write_text(
+                    json.dumps({"farm_mode": farm}), encoding="utf-8")
+            except OSError:
+                pass
+            self._json({"ok": True, "farm_mode": farm})
+        else:
+            self._json({"error": "not found"}, 404)
+
+
+def warm_device_models():
+    """启动时缓存一次在线设备的市售名，使旧格式日志也能反查出设备名。"""
+    try:
+        for d in adb_devices().get("devices", []):
+            if d.get("state") == "device":
+                device_tag(d["serial"])
+    except Exception as e:
+        log(f"预热设备名失败: {e}")
+
+
+if __name__ == "__main__":
+    from desktop import main
+    main()

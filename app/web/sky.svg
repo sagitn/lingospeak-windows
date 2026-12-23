@@ -1,0 +1,80 @@
+<svg class="sky-art" viewBox="0 0 540 180" fill="none" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="cloud" x2="0" y2="1">
+      <stop stop-color="white" stop-opacity=".9"/><stop offset="1" stop-color="white" stop-opacity=".15"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2=".6" y2="1">
+      <stop stop-color="#80dfff"/><stop offset=".45" stop-color="#369eff"/><stop offset="1" stop-color="#2162d7"/>
+    </linearGradient>
+    <linearGradient id="fur" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#fff"/><stop offset=".8" stop-color="#fff9ed"/><stop offset="1" stop-color="#f3d8b5"/>
+    </linearGradient>
+    <linearGradient id="ginger" x1="0" y1="0" x2=".9" y2="1">
+      <stop stop-color="#ffcc79"/><stop offset="1" stop-color="#ff9955"/>
+    </linearGradient>
+    <linearGradient id="cover" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ff9b62"/><stop offset="1" stop-color="#f45243"/>
+    </linearGradient>
+    <path id="sparkle" d="M0-9Q1-1 7 0Q1 1 0 9Q-1 1-7 0Q-1-1 0-9Z"/>
+    <path id="note" d="M0 0v-18l17-4v16m-17-8 17-4M0 0a5 3.6-18 1 1-10 2A5 3.6-18 1 1 0 0m17-6a5 3.6-18 1 1-10 2 5 3.6-18 1 1 10-2" fill="currentColor" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round"/>
+  </defs>
+  <g class="clouds">
+    <path d="M43 144c6-21 23-34 45-29 6-31 46-45 68-27 26-26 75-14 79 30 50-9 70 18 74 62H0c0-18 21-38 43-36Z" fill="url(#cloud)" opacity=".66"/>
+    <path d="M372 137c8-35 45-47 74-34 0-24 20-41 42-36 6-21 26-30 52-26v139H360Z" fill="url(#cloud)"/>
+    <path d="M0 180c72-29 170-12 220-26 103-26 142 15 216-2 48-11 71-35 104-28v56Z" fill="#fff" opacity=".49"/>
+  </g>
+  <path class="trail" d="M20 79C91 103 130 69 111 54C86 34 66 108 164 52" stroke="#689ddc" stroke-width="2" stroke-linecap="round" stroke-dasharray="5 7" opacity=".68"/>
+  <g class="plane" transform="rotate(-8 181 42)">
+    <path d="m145 29 68-9-30 46-7-17Z" fill="#fff"/>
+    <path d="m168 41 45-21-37 29-5 12Z" fill="#519cf5"/>
+    <path d="m171 61 10-8-5-4Z" fill="#2674dd"/>
+    <path d="m176 49 37-29-30 46Z" fill="#e0f1ff"/>
+  </g>
+  <use href="#sparkle" transform="translate(205 99) scale(1.2)" fill="#ffbd41"/>
+  <use href="#sparkle" transform="translate(442 36)" fill="#fff"/>
+  <use href="#sparkle" transform="translate(477 114) scale(1.45)" fill="#ffbf40"/>
+  <use class="far-star" href="#sparkle" transform="translate(147 129)" fill="#fff"/>
+  <use href="#sparkle" transform="translate(256 24) scale(.7)" fill="white"/>
+  <use href="#note" transform="translate(429 93) rotate(12) scale(1.08)" color="#4697f1"/>
+  <path d="M231 66V48q10 2 11 9-5-3-8-2v11c0 6-12 9-12 3 0-4 6-6 9-5" fill="#559ff0" transform="rotate(-18 231 56)"/>
+  <g transform="translate(329 0)">
+    <!-- Soft ear cushions, white fur and two orange patches. -->
+    <path d="M-66 92Q-73 12 0 12Q73 12 66 91" stroke="#2758a0" stroke-width="16"/>
+    <path d="M-66 89Q-73 9 0 9Q73 9 66 89" stroke="url(#blue)" stroke-width="12"/>
+    <path d="M-53 42Q-36 5 8 7" stroke="#c7f5ff" stroke-width="3" stroke-linecap="round"/>
+    <path d="M-72 180c4-37 25-54 46-57h53c28 3 43 19 47 57" fill="#ffe6c2" stroke="#644f47" stroke-width="2.7"/>
+    <g transform="rotate(-5 0 88)" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-58 66q-9-19-7-38c1-13 23-1 39 13q25-9 49-1C47 21 61 18 63 27q3 20-6 42c8 10 12 26 8 39-6 22-33 32-64 32s-59-8-65-31c-5-17-1-30 6-43Z" fill="url(#fur)"/>
+      <path d="M-61 92q-2-16 4-25-12-31-6-43 8-6 37 17 16-5 23-4C-7 64-27 84-61 92Z" fill="url(#ginger)"/>
+      <path d="M9 38q9 0 14 2C38 29 56 16 62 26q4 16-5 42l4 11C33 74 16 58 9 38Z" fill="url(#ginger)"/>
+      <path d="M-64 89q0-13 6-23-9-19-7-38c1-13 23-1 39 13q25-9 49-1C47 21 61 18 63 27q3 20-6 42c8 10 12 26 8 39-6 22-33 32-64 32s-59-8-65-31q-3-8 0-20Z" stroke="#543e43" stroke-width="3.1"/>
+      <path d="M-54 55q-4-10-3-22 11 4 17 13m77 1q7-8 18-12 1 9-3 20" fill="#ff9784" stroke="#af6549" stroke-width="2"/>
+      <path d="m-24 44 6 9m-17-3 7 9m60-12-5 8" stroke="#e38140" stroke-width="4"/>
+      <g fill="#fa9787" opacity=".64"><ellipse cx="-39" cy="103" rx="10" ry="6"/><ellipse cx="40" cy="102" rx="10" ry="6"/></g>
+      <g fill="#372d39">
+        <ellipse cx="-25" cy="89" rx="7.4" ry="9.4"/><ellipse cx="25" cy="89" rx="7.4" ry="9.4"/>
+      </g>
+      <g fill="white"><circle cx="-27" cy="86" r="2.6"/><circle cx="23" cy="86" r="2.6"/></g>
+      <path d="M-5 97q5-3 10 0l-5 5Z" fill="#e78774"/>
+      <path d="M-10 104q5 5 10-2 5 7 10 2" stroke="#573b40" stroke-width="2.6"/>
+      <path d="m-50 99-9-2m10 10-10 2m109-10 10-3m-10 11 8 2" stroke="#966750" stroke-width="2"/>
+      <g stroke="#20457b" stroke-width="3">
+        <rect x="-80" y="68" width="25" height="46" rx="12" fill="url(#blue)"/>
+        <rect x="55" y="67" width="25" height="46" rx="12" fill="url(#blue)"/>
+        <path d="M-61 71q-6 16 0 39M61 71q6 16 0 39"/>
+      </g>
+      <path d="M-73 81v14m145-15v11" stroke="#96e4ff" stroke-width="4"/>
+    </g>
+    <!-- Open book -->
+    <g stroke-linejoin="round">
+      <path d="M-66 126q34-12 66 9 32-22 66-9l-7 54H-58Z" fill="#fff" stroke="#83473c" stroke-width="2.7"/>
+      <path d="M-64 127q34-3 59 11m10 0q29-14 59-11" stroke="#e7c399" stroke-width="2"/>
+      <path d="m-70 130 70 11 70-11-11 57H-59Z" fill="url(#cover)" stroke="#983e33" stroke-width="3"/>
+      <path d="M0 142v41" stroke="#b84339" stroke-width="5"/>
+      <path d="m-52 141 36 6m-35 2 20 4" stroke="#ffda97" stroke-width="3" stroke-linecap="round"/>
+      <use href="#sparkle" transform="translate(28 156) scale(1.25)" fill="#ffe6ad"/>
+      <path d="M-64 147q-18-6-20 8-4 19 17 19 13 0 14-11 2-12-11-16Zm128 0q18-6 20 8 4 19-17 19-13 0-14-11-2-12 11-16Z" fill="url(#fur)" stroke="#634547" stroke-width="2.8"/>
+      <path d="m-61 163 1 7m-8-6v8m129-9-1 7m8-6v8" stroke="#c39b82" stroke-width="2.4" stroke-linecap="round"/>
+    </g>
+  </g>
+</svg>
