@@ -186,6 +186,14 @@ dialog .row:first-child { margin-bottom:16px }
 .option small { margin-top:5px; font-weight:400 }
 .stack { display:grid; gap:18px }
 .stack input,.timing-fields input { margin-top:6px }
+.wireless-fields { display:grid; grid-template-columns:minmax(0,1fr) minmax(90px,30%); gap:12px }
+.wireless-fields label { min-width:0 }
+#previousAddress { display:block; margin-top:4px }
+.wireless-address { display:flex; align-items:center; flex-wrap:wrap; gap:6px 14px; margin:10px 0 0 56px }
+.wireless-address small { flex:1 1 150px; min-width:0 }
+.wireless-actions { display:flex; gap:18px; margin-left:auto }
+.wireless-address .link { min-height:34px }
+.wireless-address .hint { display:block; color:var(--body); margin-top:3px }
 #proxyList { list-style:none; padding:4px 14px; margin:16px 0; border-radius:12px; background:var(--soft); font-size:14px }
 #proxyList li { display:flex; align-items:center; gap:8px; min-height:48px }
 #proxyList li+li { border-top:1px solid var(--line) }
@@ -403,7 +411,11 @@ pre { white-space:pre-wrap; word-break:break-word; font:13px/1.9 "SFMono-Regular
   .live-row>div { width:100%; order:1 }
   .live-row .text { margin-left:0 }
   .live-row button { font-size:13px; padding-inline:7px }
-  .device-row details { margin-left:0 }
+  .device-row details,.wireless-address { margin-left:0 }
+  .wireless-address small:has(.hint) { flex-basis:100% }
+  .wireless-actions .link { min-height:40px }
+  .wireless-fields { grid-template-columns:minmax(0,1fr) 88px; gap:8px }
+  .wireless-fields input { padding-inline:8px }
   .device-row .secondary,.device-row .danger { padding-inline:10px }
   .device-title { gap:4px }
   .route { flex-wrap:wrap; gap:5px 10px }

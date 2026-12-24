@@ -288,6 +288,18 @@
       <button class="primary">配对</button>
     </form>
   </dialog>
+  <dialog id="wirelessDialog" aria-labelledby="wirelessTitle">
+    <div class="row"><h2 id="wirelessTitle" data-i="devices">修改无线地址</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
+    <form id="wirelessForm" class="stack">
+      <div><b id="wirelessName"></b><small id="previousAddress"></small></div>
+      <div class="wireless-fields">
+        <label>IP 地址<input id="wirelessHost" type="text" autocomplete="off" spellcheck="false" required maxlength="253" placeholder="设备 IP"></label>
+        <label>端口<input id="wirelessPort" type="number" inputmode="numeric" min="1" max="65535" required placeholder="连接端口"></label>
+      </div>
+      <small>请填写无线调试页面上的连接端口。确认是原设备后才会更新地址，保留备注和定时计划。</small>
+      <div class="row"><button type="button" class="text" data-close>取消</button><button id="wirelessSubmit" class="primary">连接并保存</button></div>
+    </form>
+  </dialog>
   <dialog id="rename" aria-labelledby="remarkTitle">
     <div class="row"><h2 id="remarkTitle">设备备注</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
     <form id="renameForm" class="stack">

@@ -448,12 +448,64 @@ function saveRemark(name) {
 }
 $('clearRemark').onclick=()=>saveRemark('');
 $('renameForm').onsubmit=e=>{ e.preventDefault(); saveRemark($('remark').value) };
+let editingWireless=null;
+function editWireless(record) {
+  editingWireless=record;
+  $('wirelessName').textContent=record.name;
+  $('previousAddress').textContent='原地址：'+record.addr;
+  const address=record.endpoint || '', split=address.lastIndexOf(':');
+  $('wirelessHost').value=address.slice(0,split).replace(/^\[|\]$/g,'');
+  $('wirelessPort').value=address.slice(split+1);
+  openDialog('wirelessDialog');
+}
+function saveWireless(record,addr) {
+  change(async()=>{
+    const submit=$('wirelessSubmit');
+    submit.disabled=true;
+    submit.textContent='正在连接…';
+    try {
+      await api('connect',{key:record.key,previous:record.addr,addr,remember:false});
+      $('wirelessDialog').close();
+      notify(`${record.name} 已连接 · ${addr}`);
+    } finally {
+      submit.disabled=false;
+      submit.textContent='连接并保存';
+    }
+  });
+}
+$('wirelessForm').onsubmit=e=>{
+  e.preventDefault();
+  const host=$('wirelessHost').value.trim().replace(/^\[|\]$/g,'');
+  const addr=(host.includes(':')?`[${host}]`:host)+':'+$('wirelessPort').value;
+  saveWireless(editingWireless,addr);
+};
+function wirelessAddress(record,g,s) {
+  const info=node('small','',record.endpoint?'Wi-Fi · '+record.endpoint:'无线调试 · 自动发现');
+  const area=node('div','wireless-address',info);
+  const hint=record.failures>=3?'连续 3 次连接失败，端口可能已变更。已暂停自动重连。':
+    record.paused?'已暂停自动连接':record.failures?`连接失败 ${record.failures}/3 次`:'';
+  if (hint) info.append(node('span','hint',hint));
+  const actions=node('div','wireless-actions',action('修改地址',()=>editWireless(record),'link'));
+  if (record.endpoint && !s.adb_pending && (record.paused || !g.links.some(d=>d.serial===record.addr && d.state==='device'))) {
+    actions.append(action('重新连接',()=>saveWireless(record,record.endpoint),'link'));
+  }
+  area.append(actions);
+  return area;
+}
 function renderDevices(s) {
   renderCast();
-  const key=JSON.stringify([groups,s.device,s.adb_pending]);
+  const records=s.wireless || [];
+  const key=JSON.stringify([groups,s.device,s.adb_pending,records]);
   if (devicesKey===key) return;
   devicesKey=key;
-  $('devs').replaceChildren(...groups.map(g=>{
+  const devices=groups.slice();
+  for (const r of records) {
+    if (!groups.some(g=>g.id===r.identity)) devices.push({
+      id:r.identity,serial:r.addr,model:'已保存的无线设备',name:r.name,online:false,links:[],glyph:'phone'
+    });
+  }
+  $('devs').replaceChildren(...devices.map(g=>{
+    const record=records.find(r=>r.identity===g.id);
     const current=g.links.some(d=>d.serial===s.device);
     const edit=action('修改备注',()=>rename(g),'icon-btn','edit');
     edit.disabled=!!s.adb_pending;
@@ -462,20 +514,25 @@ function renderDevices(s) {
     const head=node('div','row',node('span','device-icon',icon(g.glyph)),
       node('div','device-label',title,node('small','',g.model || g.id)));
     if (current && (g.online || s.adb_pending)) head.append(node('span','chip active','已选定'));
-    else if (!s.adb_pending) head.append(action(g.online?'选定':'重连',()=>connect(g.serial),'secondary'));
+    else if (!s.adb_pending && (g.online || !record)) head.append(action(g.online?'选定':'重连',()=>connect(g.serial),'secondary'));
+    const item=node('div','device-row',head);
+    if (record) item.append(wirelessAddress(record,g,s));
+    if (!g.links.length) return item;
     const detail=node('details','',node('summary','',`连接方式 · ${g.links.length}`));
     for (const d of g.links) {
       const route=node('div','route row',node('span','',`${d.usb?'USB':'Wi-Fi'} · ${d.serial}`),
         node('span','',s.adb_pending?'待确认':d.state==='device'?'在线':d.state));
       if (!s.adb_pending) {
-        if (d.serial!==s.device || d.state!=='device') route.append(action(d.state==='device'?'使用此连接':'重连',()=>connect(d.serial),'link'));
+        if (d.state==='device' && d.serial!==s.device) route.append(action('使用此连接',()=>connect(d.serial),'link'));
+        else if (d.state!=='device' && !record) route.append(action('重连',()=>connect(d.serial),'link'));
         if (!d.usb) route.append(action('断开',()=>disconnect(d.serial)));
       }
       detail.append(route);
     }
-    return node('div','device-row',head,detail);
+    item.append(detail);
+    return item;
   }));
-  if (!groups.length) $('devs').append(empty(s.adb_pending?'正在读取设备…':'未发现设备，请连接 USB 或添加无线设备。'));
+  if (!devices.length) $('devs').append(empty(s.adb_pending?'正在读取设备…':'未发现设备，请连接 USB 或添加无线设备。'));
 }
 let casting=null, castKey='', castRequest=0, gpuRequest=false;
 function castDevices() {

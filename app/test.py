@@ -23,6 +23,7 @@ import pygame
 from course_intro import recover_intro
 import course_ui
 import speech_tempo
+import wireless
 from run_ledger import RunLedger
 
 RUN_LEDGER = None
@@ -49,7 +50,7 @@ def _adb_online_serials() -> list:
                            text=True, timeout=15)
         out = (r.stdout or "").replace("\r", "")
         return [ln.split("\t")[0] for ln in out.splitlines()[1:]
-                if ln.split("\t")[-1].strip() in ("device", "offline")]
+                if ln.split("\t")[-1].strip() == "device"]
     except Exception as e:
         log(f"⚠️ adb devices 失败: {e}")
         return []
@@ -185,62 +186,35 @@ def save_debug_screenshot(d, prefix="debug"):
 # ==============================
 # ADB / 连接管理
 # ==============================
-def adb_connect(serial: str) -> bool:
-    try:
-        result = subprocess.run(
-            ["adb", "connect", serial],
-            capture_output=True, text=True, timeout=15,
-        )
-        output = ((result.stdout or "") + (result.stderr or "")).strip()
-        log(f"🔌 adb connect 输出: {output}")
-        return "connected" in output.lower()
-    except Exception as e:
-        log(f"❌ adb connect 异常: {e}")
-        return False
-
-
-def ensure_device_online(serial: str) -> bool:
-    try:
-        result = subprocess.run(
-            ["adb", "devices"], capture_output=True, text=True, timeout=10,
-        )
-        for line in (result.stdout or "").splitlines():
-            if serial in line and "\tdevice" in line:
-                return True
-        return False
-    except Exception:
-        return False
-
-
 def connect_u2(serial: str):
-    if not ensure_device_online(serial):
-        adb_connect(serial)
-        time.sleep(1)
-    return u2.connect(serial)
+    global _ADB_SERIAL_CACHE
+    if _BARE_IPV4.fullmatch(serial):
+        serial = current_adb_serial()
+        if _BARE_IPV4.fullmatch(serial):
+            serial += ":5555"
+    device = wireless.worker_device(u2, serial)
+    _ADB_SERIAL_CACHE = device.serial
+    return device
 
 
 def reconnect_u2():
     while True:
         try:
             log("🔄 正在尝试重连设备...")
-            invalidate_adb_serial()
-            # mDNS（含 "._"）与 USB 序列号由 adb 自动发现，无需 connect；
-            # IP 形态才尝试 adb connect（裸 IP 时 adb 自身会回退试 5555）
-            if "." in DEVICE_ADDR and "._" not in DEVICE_ADDR:
-                adb_connect(DEVICE_ADDR)
-            current_adb_serial()
-            time.sleep(1)
-            d = connect_u2(DEVICE_ADDR)
+            d = reconnect_u2_once()
             log(f"✅ 已连接设备: {d.device_info.get('brand','')} {d.device_info.get('model','')}")
             return d
+        except wireless.Unavailable as e:
+            if e.paused:
+                raise SystemExit(str(e))
+            log(f"⚠️ {e}，{e.retry_in} 秒后重试")
+            time.sleep(e.retry_in)
         except Exception as e:
             log(f"⚠️ 重连失败: {e}")
             time.sleep(3)
 
 
-# reconnect_u2 实为无限重试，主循环用带宽限的 wait_device_back 避免设备消失时无限挂起
 def device_reachable() -> bool:
-    invalidate_adb_serial()
     try:
         return current_adb_serial() in _adb_online_serials()
     except Exception:
@@ -248,12 +222,8 @@ def device_reachable() -> bool:
 
 
 def reconnect_u2_once():
-    """重连一次，失败立即抛异常（不进入 reconnect_u2 的死重试）。"""
+    """只使用一次受限的重连机会，已在线时直接复用。"""
     invalidate_adb_serial()
-    if "." in DEVICE_ADDR and "._" not in DEVICE_ADDR:
-        adb_connect(DEVICE_ADDR)
-    current_adb_serial()
-    time.sleep(1)
     d = connect_u2(DEVICE_ADDR)
     d.device_info
     return d
@@ -263,13 +233,20 @@ DEVICE_RECOVERY_WAIT = int(os.environ.get("LINGO_DEVICE_WAIT", "300"))
 
 
 def wait_device_back(wait=None):
-    """设备失联恢复：快速重连一次；仍找不到则等 wait 秒再试一轮。
-    成功返回 u2 句柄，失败返回 None（调用方据此跳过本设备）。"""
+    """无线按设备的剩余次数重连；其他临时故障保留原来的等待恢复流程。"""
     wait = DEVICE_RECOVERY_WAIT if wait is None else wait
+
+    def delay(seconds, reason):
+        log(f"⏳ {reason}，{seconds} 秒后重试")
+        time.sleep(seconds)
+
     try:
-        d = reconnect_u2_once()
+        d = wireless.recover(reconnect_u2_once, delay, wait)
         log(f"✅ 设备已恢复: {d.device_info.get('brand','')} {d.device_info.get('model','')}")
         return d
+    except wireless.Unavailable as e:
+        log(f"⚠️ {e}")
+        return None
     except Exception:
         pass
     log(f"⏳ 设备 {DEVICE_ADDR} 暂不可见，{wait} 秒后再试一轮...")
@@ -3019,7 +2996,7 @@ def main_loop(d):
                 save_debug_screenshot(d, prefix="idle_rounds_break")
                 break
         scores_prev_round = DAILY_SCORE_COUNT
-        # 设备失联：adb 列表刷新重连一次，仍找不到则等 5 分钟再试；不回来就中止本设备
+        # 设备失联：在恢复时限内重试，达到无线失败上限就让其他设备继续。
         try:
             d.shell("echo ok")
             device_ok = True
@@ -3244,7 +3221,7 @@ def startup_permissions(model):
 if __name__ == "__main__":
     if "--sync-chapters" in sys.argv:
         try:
-            result = sync_chapters(u2.connect(DEVICE_ADDR))
+            result = sync_chapters(connect_u2(DEVICE_ADDR))
         except (AccountUnconfirmed, AccountChanged, ChapterNavigationError) as exc:
             result = {"ok": False, "error": str(exc)}
         except Exception:

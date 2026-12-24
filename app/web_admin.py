@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 from run_ledger import read_report
 import scrcpy_windows
+import wireless
 
 if os.name == "nt":
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace", line_buffering=True)
@@ -111,6 +112,7 @@ def adb_devices():
                 bind_device_identity(conf, addr, identity)
         if json.dumps(conf, sort_keys=True) != before:
             save_conf(conf)
+    routes().confirmed(devs)
     return {"devices": devs, "remarks": conf.get("device_remarks", {})}
 
 
@@ -192,12 +194,26 @@ DEVICE_DISPLAY = DeviceDisplay()
 
 
 def read_device_identity(addr):
-    for prop in ("ro.serialno", "ro.boot.serialno"):
-        value = run_cmd(["adb", "-s", addr, "shell", "getprop", prop], 5).strip()
-        if (re.fullmatch(r"[A-Za-z0-9_-]{4,128}", value)
-                and value.lower() not in {"unknown", "null", "none", "0123456789abcdef"}):
-            return value
-    return None
+    return wireless.read_identity(addr, run_cmd)
+
+
+def routes():
+    return wireless.Routes(DEVICE_CONF.parent)
+
+
+def wireless_records(conf):
+    entries = []
+    for key, row in routes().records(conf).items():
+        addr = row["addr"]
+        identity = key.removeprefix("hw:")
+        name = (conf.get("device_identity_remarks", {}).get(identity)
+                or conf.get("device_remarks", {}).get(addr) or row.get("label")
+                or conf.get("device_models", {}).get(addr, {}).get("label") or addr)
+        failures = row.get("failures", 0)
+        entries.append({"key": key, "identity": identity, "addr": addr, "name": name,
+                        "endpoint": wireless.endpoint(addr), "failures": failures,
+                        "paused": wireless.paused(row)})
+    return entries
 
 
 def bind_device_identity(conf, addr, identity):
@@ -267,8 +283,11 @@ def online_daily_address(conf, key, devices):
 
 
 def daily_view(conf, devices):
+    records = routes().records(conf)
+
     def address(key):
         return (online_daily_address(conf, key, devices)
+                or records.get(key, {}).get("addr")
                 or next((a for a in conf.get("device_identities", {})
                          if daily_key(conf, a) == key), key))
     return {"daily_devices": [address(k) for k in conf.get("daily_devices", [])],
@@ -287,15 +306,15 @@ def connect_daily_device(key):
     addr = online_daily_address(conf, key, devices)
     if addr and (not key.startswith("hw:") or read_device_identity(addr) == key[3:]):
         return {"ok": True, "addr": addr}
-    candidates = [a for a in conf.get("device_identities", {})
-                  if daily_key(conf, a) == key] if key.startswith("hw:") else [key]
-    for candidate in reversed(candidates):
-        if not adb_connect(candidate).get("ok"):
-            continue
-        # A stale endpoint may now belong to another device; verify before starting a lesson.
-        if key.startswith("hw:") and read_device_identity(candidate) != key[3:]:
-            continue
-        return {"ok": True, "addr": candidate}
+    if addr:
+        return {"ok": False, "error": "暂时无法确认原设备身份", "retry_adb": True}
+    record = routes().records(conf).get(key)
+    candidate = record["addr"] if record else normalize_addr(key)
+    if record and wireless.paused(record):
+        return {"ok": False, "paused": True,
+                "error": "已暂停自动连接" if record.get("disabled") else wireless.CHANGED}
+    if wireless.endpoint(candidate) and (record or not key.startswith("hw:")):
+        return connect_wireless(key, candidate, manual=False)
     return {"ok": False, "error": "设备未在线，未找到匹配硬件身份的连接"}
 
 
@@ -320,21 +339,50 @@ def normalize_addr(addr):
     return addr
 
 
-def adb_connect(addr):
+def connect_wireless(key, addr, *, manual, previous=None):
+    result = routes().connect(key, addr, run_cmd, manual=manual, previous=previous)
+    DEVICE_DISPLAY.invalidate()
+    if not result["ok"]:
+        return result
+    addr, identity = result["addr"], result["identity"]
+    with CONF_LOCK:
+        conf = load_conf()
+        old = previous or addr
+        name = conf.get("device_remarks", {}).get(old) or result.get("label")
+        bind_device_identity(conf, addr, identity)
+        if name and identity not in conf.get("device_identity_remarks", {}):
+            update_device_remark(conf, addr, name)
+        if previous and previous != addr:
+            if conf.get("device") == previous:
+                conf["device"] = addr
+            if previous in conf.get("device_models", {}):
+                conf["device_models"].setdefault(addr, conf["device_models"][previous])
+            if key == previous and previous not in conf.get("device_identities", {}):
+                # A previously unverified address may already be in a queue.
+                bind_device_identity(conf, previous, identity)
+        save_conf(conf)
+    return result
+
+
+def adb_connect(addr, *, key=None, previous=None):
+    if not isinstance(addr, str):
+        return {"ok": False, "error": "缺少设备地址"}
     addr = normalize_addr(addr)
     if not addr:
         return {"ok": False, "error": "缺少设备地址"}
+    conf = load_conf()
+    if key is not None or previous is not None:
+        record = routes().records(conf).get(key) if isinstance(key, str) else None
+        if not record or record["addr"] != previous:
+            return {"ok": False, "error": "设备记录已变更，请刷新设备"}
+        return connect_wireless(key, addr, manual=True, previous=previous)
     if ":" not in addr:
         # USB and auto-discovered mDNS addresses are already registered with ADB.
         rows = (adb_row(line) for line in run_cmd(["adb", "devices"], 15).splitlines())
         online = any(row and row["serial"] == addr and row["state"] == "device" for row in rows)
         return {"ok": online, "addr": addr,
                 "output": "设备在线" if online else "设备不在线，请检查连接与调试授权"}
-    out = run_cmd(["adb", "connect", addr], 25)
-    DEVICE_DISPLAY.invalidate()
-    ok = ("connected" in out.lower() and "cannot" not in out.lower()
-          and "failed" not in out.lower()) or "already connected" in out.lower()
-    return {"ok": ok, "addr": addr, "output": out}
+    return connect_wireless(daily_key(conf, addr), addr, manual=True)
 
 
 def adb_pair(addr, code):
@@ -349,9 +397,19 @@ def adb_pair(addr, code):
 
 
 def adb_disconnect(addr):
+    if not isinstance(addr, str):
+        return {"ok": False, "error": "请指定要断开的设备"}
     addr = normalize_addr(addr)
-    out = run_cmd(["adb", "disconnect", addr] if addr else ["adb", "disconnect"], 25)
+    if not addr or addr.startswith("-"):
+        return {"ok": False, "error": "请指定要断开的设备"}
+    out = run_cmd(["adb", "disconnect", addr], 25)
     DEVICE_DISPLAY.invalidate()
+    if out.startswith("__ERR__"):
+        return {"ok": False, "error": wireless.BUSY}
+    if not re.search(r"(?im)^disconnected(?:\s|$)", out):
+        return {"ok": False, "error": "断开失败，请刷新设备后重试"}
+    if wireless.endpoint(addr) or wireless.mdns(addr):
+        routes().pause(daily_key(load_conf(), addr), addr)
     return {"ok": True, "addr": addr, "output": out}
 
 
@@ -568,6 +626,7 @@ def sync_chapters(device):
                 cwd=str(BASE_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, creationflags=0x08000000 if os.name == "nt" else 0,
                 env={**os.environ, "LINGO_DEVICE": device, "LINGO_RUN_TOKEN": token,
+                     "LINGO_DEVICE_KEY": daily_key(load_conf(), device),
                      "LINGO_RESET_DAILY": "0", "LINGO_FARM": "0", "PYTHONUTF8": "1"})
             CHAPTER_JOB = {"pid": proc.pid, "device": device, "run_token": token, "mode": "chapter_sync"}
             CHAPTER_RESULT = {"run_token": token}
@@ -638,6 +697,7 @@ def _start_lingo(device=None, reset_daily=False, device_wait=None, mode="reading
     logname = f"run_web_{device_tag(addr)}_{time.strftime('%m%d_%H%M')}.{run_token}.log"
     logpath = LOGS_DIR / logname
     env = {**os.environ, "LINGO_DEVICE": addr, "PYTHONUTF8": "1",
+           "LINGO_DEVICE_KEY": "hw:" + identity if identity != addr else addr,
            "LINGO_FORCE_LANDSCAPE":
                "1" if load_conf().get("force_landscape", True) else "0",
            "LINGO_RESET_DAILY": "1" if reset_daily else "0",
@@ -866,8 +926,8 @@ def run_daily_playback(devices):
         connection = connect_daily_device(key)
         result = (start_lingo(device=connection["addr"], mode="playback_forever", daily_key=key)
                   if connection.get("ok") else connection)
-        if result.get("retry_adb"):
-            log("ADB 暂时不可用，保留待启动的定时播放")
+        if result.get("retry_adb") or result.get("retry_in") or result.get("paused"):
+            log(f"保留待启动的定时播放 {key}：{result.get('error')}")
             continue
         with CONF_LOCK:
             conf = load_conf()
@@ -903,13 +963,20 @@ def daily_scheduler_loop():
                 continue
             if conf.get("daily_last_fired") != today:
                 stop_forever_tasks()
-            if adb_devices().get("error"):
+            scan = adb_devices()
+            if scan.get("error"):
                 continue  # Leave today's queue intact until ADB can answer.
             conf = load_conf()
             devices = [d for d in (conf.get("daily_devices") or []) if d]
+            # No five-minute wait or automatic connection for a paused endpoint.
+            # Keep the queue and tried list intact so a corrected route can resume.
+            paused = {k for k, row in routes().records(conf).items() if wireless.paused(row)
+                      and not online_daily_address(conf, k, scan["devices"])}
             if not devices:
                 if conf.get("daily_last_fired") == today:
-                    run_daily_playback(conf.get("daily_tried", []))
+                    run_daily_playback([k for k in conf.get("daily_tried", []) if k not in paused])
+                    continue
+                if daily_key(conf, conf.get("device") or "") in paused:
                     continue
                 pids, _ = lingo_pids()
                 if pids:
@@ -918,7 +985,7 @@ def daily_scheduler_loop():
                     continue
                 connection = connect_daily_device(conf.get("device") or "")
                 r = start_lingo(device=connection["addr"]) if connection.get("ok") else connection
-                if r.get("retry_adb"):
+                if r.get("retry_adb") or r.get("paused") or r.get("retry_in"):
                     continue
                 save_conf({"daily_last_fired": today})
                 log(f"⏰ 每日定时读课已自动启动: {r.get('device') or r.get('error')}"
@@ -927,6 +994,10 @@ def daily_scheduler_loop():
                     key = daily_key(load_conf(), connection["addr"])
                     save_conf({"daily_tried": [key], "daily_playback_started": [], "daily_playback_results": {}})
                     run_daily_playback([key])
+                continue
+            devices = [d for d in devices if d not in paused]
+            if not devices:
+                reclaim_playback_results()
                 continue
             tried = [d for d in (conf.get("daily_tried") or []) if d]
             if conf.get("daily_last_fired") == today and all(d in tried for d in devices):
@@ -952,6 +1023,11 @@ def daily_scheduler_loop():
                     continue
                 connection = connect_daily_device(addr)
                 if not connection.get("ok"):
+                    if connection.get("paused"):
+                        log(f"每日定时：{addr} {connection['error']}")
+                        paused.add(addr)
+                        idx += 1
+                        continue
                     log(f"⚠️ 每日定时：{addr} 连接失败，暂记跳过，稳定设备跑完后再等待重试")
                     skipped.add(addr)
                     idx += 1
@@ -974,10 +1050,13 @@ def daily_scheduler_loop():
             # 稳定在线设备已跑完；掉线设备进入等待重试：每台等 5 分钟再试一次
             while load_conf().get("daily_enabled"):
                 tried = [d for d in (load_conf().get("daily_tried") or []) if d]
-                pend = [d for d in devices if d not in tried and d not in retried]
+                pend = [d for d in devices if d not in tried and d not in retried and d not in paused]
                 if not pend:
                     break
                 addr = pend[0]
+                if wireless.paused(routes().saved().get(addr, {})):
+                    paused.add(addr)
+                    continue
                 log(f"⏳ 等待重试掉线设备 {addr}（5 分钟后检查）...")
                 time.sleep(300)
                 if not load_conf().get("daily_enabled"):
@@ -985,8 +1064,15 @@ def daily_scheduler_loop():
                 connection = connect_daily_device(addr)
                 r = (start_lingo(device=connection["addr"], device_wait=300, daily_key=addr)
                      if connection.get("ok") else connection)
+                if r.get("paused"):
+                    paused.add(addr)
+                    continue
                 if r.get("retry_adb"):
                     break
+                if r.get("retry_in"):
+                    # Let the ordinary scheduler revisit this device after backoff.
+                    retried.add(addr)
+                    continue
                 retried.add(addr)
                 save_conf({"daily_retried": sorted(retried)})
                 if not r.get("ok"):
@@ -997,7 +1083,8 @@ def daily_scheduler_loop():
                 wait_lingo_done()
                 record_daily_delta(addr, r.get("started_ts") or int(time.time()))
                 save_conf({"daily_tried": [d for d in (load_conf().get("daily_tried") or []) if d != addr] + [addr]})
-            if set(devices).issubset(load_conf().get("daily_tried", [])):
+            devices = [key for key in devices if key not in paused]
+            if devices and set(devices).issubset(load_conf().get("daily_tried", [])):
                 run_daily_playback(devices)
         except Exception as e:
             log(f"⚠️ 每日调度异常: {e}")
@@ -1179,7 +1266,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         elif u.path == "/api/devices":
-            self._json(DEVICE_DISPLAY.get())
+            self._json({**DEVICE_DISPLAY.get(), "wireless": wireless_records(load_conf())})
         elif u.path == "/api/status":
             adb = DEVICE_DISPLAY.get()
             online = adb.get("devices", [])
@@ -1205,6 +1292,7 @@ class Handler(BaseHTTPRequestHandler):
                         "devices": online, "remarks": conf.get("device_remarks", adb.get("remarks", {})),
                         "adb_error": adb.get("error"), "adb_pending": adb["adb_pending"],
                         "adb_checked_at": adb["adb_checked_at"],
+                        "wireless": wireless_records(conf),
                         "device": device, "log": conf.get("log"),
                         "force_landscape": conf.get("force_landscape", True),
                         "farm_mode": bool(conf.get("farm_mode", False)),
@@ -1249,7 +1337,7 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/preferences":
             self._json(save_preferences(body))
         elif u.path == "/api/connect":
-            r = adb_connect(body.get("addr"))
+            r = adb_connect(body.get("addr"), key=body.get("key"), previous=body.get("previous"))
             if r.get("ok") and body.get("remember", True):
                 save_conf({"device": r["addr"]})
                 # 连上即视为选定设备：若任务在跑，提示需重启才换机

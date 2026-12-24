@@ -18,6 +18,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE.parent))
 from course_intro import recover_intro
 import course_ui
+import wireless
 from course_ui import workbench_entry
 from run_ledger import RunLedger
 
@@ -407,11 +408,24 @@ class Runner:
         self.userid = None
         self.pending_plays = self.failures = 0
         self.reopened_at_end = False
-        self.d = u2.connect(args.serial)
         output_base = Path(os.environ["LINGO_DATA_DIR"]) / "playback" if os.environ.get("LINGO_DATA_DIR") else BASE
         self.output = output_base / args.output
         self.output.mkdir(exist_ok=True)
         self.events = self.output / 'events.jsonl'
+        self.d = self.connect()
+
+    def connect(self):
+        def delay(seconds, reason):
+            self.emit('recovery', reason=f'{reason}，{seconds} 秒后重试')
+            for _ in range(seconds):
+                if (self.output / 'STOP').exists():
+                    self.stop_reason = '用户停止（设备未连接）'
+                    raise PlaybackStopped()
+                if hasattr(self, 'started_at'):
+                    self.check_stop()
+                time.sleep(1)
+
+        return wireless.recover(lambda: wireless.worker_device(u2, self.args.serial), delay)
 
     def dump(self):
         if hasattr(self, "started_at"):
@@ -427,7 +441,7 @@ class Runner:
                 if attempt == 2:
                     raise
                 time.sleep(1)
-                self.d = u2.connect(self.args.serial)
+                self.d = self.connect()
         (self.output / 'latest.xml').write_text(xml, encoding='utf-8')
         return ET.fromstring(xml)
 
@@ -1085,7 +1099,10 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1 or not all(0 <= delay <= 3 for delay in (args.play_delay, args.next_delay, args.entry_delay)):
         parser.error('轮数至少 1，播放、翻题和入章等待范围为 0–3 秒')
-    runner = Runner(args)
+    try:
+        runner = Runner(args)
+    except (PlaybackStopped, wireless.Unavailable) as exc:
+        raise SystemExit(str(exc) or '已停止播放') from None
     try:
         runner.run()
     except PlaybackStopped:

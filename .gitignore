@@ -18,6 +18,7 @@
 !/app/speech_tempo.py
 !/app/test.py
 !/app/web_admin.py
+!/app/wireless.py
 !/app/playback/
 !/app/playback/playback_runner.py
 !/app/web/

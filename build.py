@@ -14,7 +14,7 @@ import zipfile
 
 APP = (
     "course_intro.py", "course_ui.py", "desktop.py", "gpu_probe.py", "run_ledger.py",
-    "scrcpy_windows.py", "speech_tempo.py", "test.py", "web_admin.py", "playback/playback_runner.py",
+    "scrcpy_windows.py", "speech_tempo.py", "test.py", "web_admin.py", "wireless.py", "playback/playback_runner.py",
     "web/console.html", "web/console.css", "web/console.js", "web/sky.svg",
 )
 ROOT = Path(__file__).resolve().parent
