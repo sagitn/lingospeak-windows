@@ -55,7 +55,9 @@ OEM_CP = (f"cp{ctypes.windll.kernel32.GetConsoleOutputCP() or ctypes.windll.kern
 
 def run_cmd(args, timeout=20):
     try:
-        r = subprocess.run(args, capture_output=True, text=True,
+        # The tray owns stdin. On Windows, a child inspecting that pipe can
+        # block at startup while the control thread waits for its next command.
+        r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            encoding=OEM_CP, errors="replace", timeout=timeout,
                            cwd=str(BASE_DIR), creationflags=0x08000000 if os.name == "nt" else 0)
         return ((r.stdout or "") + (r.stderr or "")).strip()
@@ -489,7 +491,7 @@ def _start_lingo(device=None, reset_daily=False, device_wait=None, mode="reading
     DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     proc = subprocess.Popen(
         command,
-        cwd=str(BASE_DIR), stdout=fout, stderr=subprocess.STDOUT,
+        cwd=str(BASE_DIR), stdin=subprocess.DEVNULL, stdout=fout, stderr=subprocess.STDOUT,
         env=env, creationflags=DETACHED if os.name == "nt" else 0,
         close_fds=True,
     )

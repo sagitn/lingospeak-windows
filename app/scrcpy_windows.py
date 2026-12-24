@@ -88,7 +88,7 @@ def start(serial, identity, label, folder):
         proc = subprocess.Popen(
             [str(exe), "-s", serial, "--turn-screen-off", "--keep-active",
              "--max-size=1280", "--window-title=" + title],
-            cwd=folder, stdout=log, stderr=subprocess.STDOUT,
+            cwd=folder, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
