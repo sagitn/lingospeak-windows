@@ -1,10 +1,13 @@
 """Durable observed XP gains; one live run per user in a shared local directory."""
 
+from contextlib import contextmanager
 import datetime as dt
 import errno
 import hashlib
+import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import uuid
@@ -69,6 +72,8 @@ class RunLedger:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.path = self.base_dir / "run_ledger.sqlite3"
         self.run_id = None
+        self.userid = None
+        self.has_inventory = False
         self._lock = None
         self._mutex = threading.RLock()
         self._pid = os.getpid()
@@ -90,6 +95,10 @@ class RunLedger:
                         xp INTEGER NOT NULL, increment INTEGER NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS observations_run_xp ON observations(run_id, xp);
+                    CREATE TABLE IF NOT EXISTS chapter_snapshots (
+                        userid TEXT PRIMARY KEY, full_at TEXT, updated_at TEXT NOT NULL,
+                        ratings TEXT NOT NULL
+                    );
                 """)
         finally:
             connection.close()
@@ -102,7 +111,7 @@ class RunLedger:
         """Acquire the user lock, persist a new run, and return its UUID string."""
         with self._mutex:
             self._check_process()
-            if self.run_id is not None:
+            if self._lock is not None:
                 raise RuntimeError("This ledger already owns a run")
             userid = str(userid)
             if not userid.strip():
@@ -129,7 +138,60 @@ class RunLedger:
                 raise
             self._lock = lock
             self.run_id = run_id
+            self.userid = userid
+            self.has_inventory = False
             return run_id
+
+    @contextmanager
+    def chapter_sync(self, userid):
+        """Lock an account for a list-only scan without creating an XP run."""
+        with self._mutex:
+            self._check_process()
+            if self._lock is not None or not userid:
+                raise RuntimeError("Cannot start chapter sync")
+            self._lock = _UserLock(self.base_dir, userid)
+            self.userid = userid
+            try:
+                yield
+            finally:
+                self._lock.close()
+                self._lock = self.userid = None
+
+    def save_chapters(self, userid, ratings, *, full):
+        """Replace a verified inventory, or refresh just the rows seen on the way."""
+        if not ratings or any(not title or type(scored) is not int or type(total) is not int
+                              or not 0 <= scored <= total or not total
+                              for title, (scored, total) in ratings.items()):
+            raise ValueError("Invalid chapter counts")
+        with self._mutex:
+            self._check_process()
+            if not userid or userid != self.userid or self._lock is None:
+                raise RuntimeError("Chapter account mismatch")
+            now = _now().isoformat()
+            full_at = now if full else None
+            connection = _connect(self.path)
+            try:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    old = connection.execute(
+                        "SELECT * FROM chapter_snapshots WHERE userid=?", (userid,)).fetchone()
+                    if old and not full:
+                        known = json.loads(old["ratings"])
+                        # A changed catalog needs another full scan. Never count removed
+                        # or renamed courses using a previous edition's totals.
+                        if all(t in known and known[t][1] == pair[1] for t, pair in ratings.items()):
+                            full_at = old["full_at"]
+                            known.update(ratings)
+                            ratings = known
+                        elif not old["full_at"]:
+                            known.update(ratings)
+                            ratings = known
+                    connection.execute(
+                        "INSERT OR REPLACE INTO chapter_snapshots VALUES (?, ?, ?, ?)",
+                        (userid, full_at, now, json.dumps(ratings, ensure_ascii=False)))
+                self.has_inventory = full_at is not None
+            finally:
+                connection.close()
 
     def observe(self, xp):
         """Record cumulative account XP; first reading is a zero-gain baseline."""
@@ -181,6 +243,7 @@ class RunLedger:
             self._lock.close()
             self._lock = None
             self.run_id = None
+            self.userid = None
 
     def __del__(self):
         lock = getattr(self, "_lock", None)
@@ -188,11 +251,36 @@ class RunLedger:
             lock.close()
 
 
+def _chapter_report(row):
+    ratings = json.loads(row["ratings"])
+    pending = [{"title": title, "scored": scored, "total": total, "unrated": total - scored}
+               for title, (scored, total) in ratings.items() if scored < total]
+    return {"full_at": row["full_at"], "updated_at": row["updated_at"],
+            "count": len(ratings), "completed": len(ratings) - len(pending),
+            "total": sum(total for _, total in ratings.values()),
+            "unrated": sum(c["unrated"] for c in pending), "pending": pending}
+
+
+def _legacy_accounts(base):
+    """Old readers predate the XP ledger. Use only an explicitly matching ID."""
+    for path in base.glob("daily*_progress.*.json"):
+        match = re.fullmatch(r"daily(?:_farm)?_progress\.([A-Za-z0-9][A-Za-z0-9_.@-]{0,127})\.json", path.name)
+        if not match or match[1].lower() in ("default", "null", "undefined"):
+            continue
+        try:
+            data = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("userid") == match[1]:
+            yield match[1]
+
+
 def read_report(base_dir):
     """Return a JSON-serializable dict with users -> days/runs. Never invent final XP."""
     base = Path(base_dir).resolve()
     path = base / "run_ledger.sqlite3"
-    report = {"generated_at": _now().isoformat(), "users": {}}
+    report = {"generated_at": _now().isoformat(), "users": {
+        uid: {"days": {}, "runs": [], "chapters": None} for uid in _legacy_accounts(base)}}
     if not path.exists():
         return report
     connection = _connect(path)
@@ -200,6 +288,11 @@ def read_report(base_dir):
         connection.execute("BEGIN")
         runs = connection.execute("SELECT * FROM runs ORDER BY started_at, run_id").fetchall()
         observations = connection.execute("SELECT * FROM observations ORDER BY id").fetchall()
+        # Do not migrate an older database on a GET request.
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chapter_snapshots'").fetchone():
+            for row in connection.execute("SELECT * FROM chapter_snapshots"):
+                user = report["users"].setdefault(row["userid"], {"days": {}, "runs": []})
+                user["chapters"] = _chapter_report(row)
     finally:
         connection.close()
     by_run = {}
@@ -238,6 +331,7 @@ def read_report(base_dir):
             if run["run_id"] not in day["run_ids"]:
                 day["run_ids"].append(run["run_id"])
     for uid, user in report["users"].items():
+        user.setdefault("chapters", None)
         user.update(first_xp=None, first_observed_at=None, current_xp=None, cumulative_change=None)
         # Older clients sometimes started a run while the UI still showed an em dash.
         # Preserve that history without attributing its observations to any account.

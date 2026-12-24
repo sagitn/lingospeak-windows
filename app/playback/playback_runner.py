@@ -550,14 +550,17 @@ class Runner:
     def inventory(self):
         self.list_page()
         seen, previous, stable = {}, None, 0
+        scan = course_ui.RatingScan(getattr(self, 'userid', None))
         for _ in range(30):
             root = self.dump()
             visible = course_view(root)[1]
+            scan.add(root)
             for title, count, _ in visible:
                 seen[title] = count
             signature = [(t, c, n.get('bounds')) for t, c, n in visible]
             stable = stable+1 if signature == previous else 0
             if visible and stable >= 2:
+                scan.save(getattr(self, 'ledger', None), print)
                 break
             previous = signature
             self.scroll('up')

@@ -172,7 +172,8 @@
         <div id="chart"></div>
       </article>
       <article class="panel">
-        <div class="row"><h2 data-i="users">账号明细</h2><small>按最近活动排序</small></div>
+        <div class="row"><h2 data-i="users">账号明细</h2><button class="link" id="syncChapters" data-i="book" disabled>同步章节</button></div>
+        <small>按最近活动排序。读课和刷分时自动同步，展开可看未完成章节。</small>
         <div id="statistics"></div>
         <small>累计变化 = 当前经验 − 该 UI 首次记录的经验。今日新增只计任务期间观测到的增长。</small>
       </article>
@@ -201,6 +202,15 @@
     </footer>
   </main>
 
+  <dialog id="chapterDialog" aria-labelledby="chapterTitle">
+    <div class="row"><h2 id="chapterTitle" data-i="book">同步章节</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
+    <form id="chapterForm" class="stack">
+      <p>请在设备上打开 LingoSpeak 主页或练习列表。只读取当前登录账号的章节进度，不录音、不评分。</p>
+      <label>选择设备<select id="chapterDevice" required></select></label>
+      <small role="status" id="chapterMessage"></small>
+      <button type="submit" class="primary" id="chapterSubmit">开始同步</button>
+    </form>
+  </dialog>
   <dialog id="proxy" aria-labelledby="proxyTitle">
     <div class="row"><h2 id="proxyTitle" data-i="globe">代理域名</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
     <p>只添加自己管理的 HTTPS 域名。请在反向代理上配置转发和登录验证。</p>

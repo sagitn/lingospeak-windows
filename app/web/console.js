@@ -64,6 +64,7 @@ const types = {
   reading:['读课','book','开始读课'],
   reading_farm:['高分读课','book'],
   reading_verification:['读课验证','book'],
+  chapter_sync:['同步章节','book'],
   playback:['刷分','repeat'],
   playback_forever:['无限刷分','infinity','开始无限刷分']
 };
@@ -375,7 +376,8 @@ function renderLive(s) {
   const jobs=s.tasks.length?s.tasks:[{device:s.device,mode:s.run_mode,pid:s.pids.join(', ')}];
   $('tasklist').replaceChildren(...jobs.map(t=>{
     const label=node('div','',node('b','',displayName(t.device)),node('span','line-detail',`PID ${t.pid}`));
-    const row=node('div','live-row',modeLabel(t.mode),label,action('查看日志',()=>goLog(t.log)));
+    const row=node('div','live-row',modeLabel(t.mode),label);
+    if (t.mode!=='chapter_sync') row.append(action('查看日志',()=>goLog(t.log)));
     if (s.tasks.length) row.append(action('停止此设备',()=>stopTask(t.device),'danger'));
     if (t.log && page==='home') api('log?name='+encodeURIComponent(t.log)+'&n=20').then(data=>{
       if (data.name!==t.log || !label.isConnected) return;
@@ -666,6 +668,85 @@ function showRun(r) {
   $('infoLog').onclick=()=>{ $('info').close(); goLog() };
   openDialog('info');
 }
+let syncingChapters='';
+function chapterControls() {
+  const busy=statusData?.running;
+  $('syncChapters').disabled=!!syncingChapters || !statusData;
+  $('syncChapters').lastChild.textContent=syncingChapters?'同步中…':'同步章节';
+  $('chapterSubmit').disabled=!!syncingChapters || busy || !$('chapterDevice').value;
+  $('chapterDevice').disabled=!!syncingChapters;
+  $('chapterSubmit').textContent=syncingChapters?'同步中…':'开始同步';
+}
+function chapterResult(r) {
+  if (!syncingChapters || syncingChapters==='starting') return;
+  if (r?.run_token!==syncingChapters) r={ok:false,error:'同步状态已变化，请刷新统计查看结果。'};
+  if (r.ok==null) return;
+  syncingChapters='';
+  if (r.ok) {
+    $('chapterDialog').close();
+    const label=r.full?`共 ${r.count} 章`:`仅核对了 ${r.count} 章`;
+    notify(`UI ${r.userid} · ${label}，未评分 ${r.unrated} 句`);
+  } else {
+    $('chapterMessage').className='bad';
+    $('chapterMessage').textContent=r.error;
+    if (!$('chapterDialog').open) notify(r.error,true);
+  }
+  loadStats();
+}
+$('syncChapters').onclick=()=>{
+  const online=groups.filter(g=>g.online);
+  const select=$('chapterDevice');
+  select.replaceChildren(...online.map(g=>new Option(g.name,g.serial,false,g.id===chosen)));
+  $('chapterMessage').className='';
+  $('chapterMessage').textContent=statusData.running?'请等当前任务结束后再同步。':
+    online.length?'同步时会滚动练习列表，请暂时不要操作设备。':'请先在设备管理中连接设备。';
+  chapterControls();
+  openDialog('chapterDialog');
+};
+$('chapterForm').onsubmit=async event=>{
+  event.preventDefault();
+  if ($('chapterSubmit').disabled) return;
+  syncingChapters='starting';
+  chapterControls();
+  const message=$('chapterMessage');
+  message.className='';
+  message.textContent='正在核对账号和章节，请稍候…';
+  try {
+    const r=await api('chapters/sync',{device:$('chapterDevice').value});
+    syncingChapters=r.run_token;
+    revision++;
+  } catch (err) {
+    syncingChapters='';
+    message.className='bad';
+    message.textContent=err.message;
+    if (!$('chapterDialog').open) notify(err.message,true);
+  } finally {
+    chapterControls();
+    await loadStatus();
+  }
+};
+function chapterProgress(id,c,expanded) {
+  if (!c) return node('div','chapter-wait',icon('book'),'章节进度待同步');
+  const done=c.full_at && !c.pending.length;
+  const count=c.full_at?`已完成 ${c.completed}/${c.count} 章`:`部分数据 · 已核对 ${c.count} 章`;
+  const stamp=v=>v.slice(0,16).replace('T',' ');
+  const when=c.full_at && c.full_at.slice(0,16)!==c.updated_at.slice(0,16)?
+    `全表 ${stamp(c.full_at)} · 更新 ${stamp(c.updated_at)}`:`更新 ${stamp(c.updated_at)}`;
+  const meta=node('span','chapter-meta',node('span','',`已评分 ${c.total-c.unrated}/${c.total} 句`),node('time','',when));
+  const missing=done?'全部完成':`${c.full_at?'':'其中 '}${c.pending.length} 章未完成`;
+  const summary=node(c.pending.length?'summary':'div','chapter-summary',
+    node('span','chapter-count',icon(c.pending.length?'right':'book'),count),
+    node('b',done?'good':'accent',`${missing} · 未评分 ${c.unrated} 句`),meta);
+  if (!c.pending.length) return node('div','chapter-box',summary);
+  const list=node('ul','chapter-list',...c.pending.map(row=>node('li','',
+    node('span','',row.title),node('small','',`已评分 ${row.scored}/${row.total}`),
+    node('b','',`未评分 ${row.unrated} 句`))));
+  list.setAttribute('aria-label',`UI ${id} 未完成章节`);
+  const box=node('details','chapter-box',summary,list);
+  box.dataset.user=id;
+  box.open=expanded;
+  return box;
+}
 function renderReport() {
   if (!report) return;
   const today=report.generated_at.slice(0,10);
@@ -702,8 +783,11 @@ function renderReport() {
   for (const r of runs) {
     if (r.last_xp!=null && observed(r)>observed(latest.get(r.userid))) latest.set(r.userid,r);
   }
-  accounts.sort(([a],[b])=>observed(latest.get(b)).localeCompare(observed(latest.get(a))));
+  const activity=([id,u])=>[observed(latest.get(id)),u.chapters?.updated_at || ''].sort()[1];
+  accounts.sort((a,b)=>activity(b).localeCompare(activity(a)));
   const assigned=accounts.filter(([,u])=>!u.unassigned);
+  const expanded=new Set(all('#statistics details[open]').map(el=>el.dataset.user));
+  const focused=document.activeElement?.closest('#statistics details')?.dataset.user;
   $('statistics').replaceChildren(...assigned.map(([id,u])=>{
     const last=latest.get(id);
     const first=node('span','',node('b','',format(u.first_xp)),node('small','','首次经验'));
@@ -713,8 +797,10 @@ function renderReport() {
       first,
       node('span','',node('b','',format(u.current_xp ?? last?.last_xp)),node('small','','当前经验')),
       node('span','',node('b','',plus(u.days[today]?.observed_gain || 0)),node('small','','今日新增')),
-      node('span','',node('b','accent',plus(u.cumulative_change)),node('small','','累计变化')));
+      node('span','',node('b','accent',plus(u.cumulative_change)),node('small','','累计变化')),
+      chapterProgress(id,u.chapters,expanded.has(id)));
   }));
+  if (focused) all('#statistics details').find(el=>el.dataset.user===focused)?.querySelector('summary').focus({preventScroll:true});
   if (!assigned.length) $('statistics').append(empty('暂无账号记录'));
   if (assigned.length<accounts.length) $('statistics').append(node('small','','旧记录中有未识别 UI 的任务，保留在运行历史中。'));
 }
@@ -801,7 +887,7 @@ $('autorefbtn').onclick=()=>{
 
 function restoreControls(s,previous) {
   const prefs=s.preferences || {}, old=previous?.preferences || {};
-  const active=s.running && (!previous?.running || String(previous.pids)!==String(s.pids));
+  const active=s.running && s.run_mode!=='chapter_sync' && (!previous?.running || String(previous.pids)!==String(s.pids));
   const idle=!s.running;
   const task=s.tasks[0];
   const next=active?(task?.mode || s.run_mode):prefs.mode || s.run_mode;
@@ -940,10 +1026,12 @@ function render(s) {
   showTiming(s.playback_ms);
   renderPicks();
   renderLive(s);
+  chapterResult(s.chapter_sync);
+  chapterControls();
   renderDevices(s);
   renderSchedule(s);
   if (!previous || JSON.stringify(previous.remarks)!==JSON.stringify(s.remarks)) renderReport();
-  if (previous?.running && !s.running) loadStats();
+  if (previous?.running && !s.running && previous.run_mode!=='chapter_sync') loadStats();
   if (page==='logs' && logAuto && followLatest && previous?.log!==s.log) loadLog(true);
 }
 let statusBusy=false;

@@ -1723,12 +1723,23 @@ def swipe_down(d):
 
 def _scroll_course_edge(d, max_swipes=100, bottom=True):
     previous = None
+    stable = 0
+    scan = course_ui.RatingScan(RUN_USER) if bottom and RUN_LEDGER is not None else None
     for attempt in range(max_swipes + 1):
-        region, rows = chapter_snapshot(d.dump_hierarchy())
+        xml = d.dump_hierarchy()
+        root = ET.fromstring(xml)
+        verify_header(root)
+        region, rows = chapter_snapshot(xml)
         if region is None or not rows:
             raise ChapterNavigationError("无法确认课程列表，停止滑动")
-        if rows == previous:
-            return
+        if scan is not None:
+            scan.add(root)
+        stable = stable + 1 if rows == previous else 0
+        # Do not publish the first missed swipe as the end of the catalog.
+        if stable >= (2 if scan and scan.continuous else 1):
+            if scan and scan.save(RUN_LEDGER, log):
+                return scan
+            return None
         if attempt == max_swipes or not (swipe_up(d) if bottom else swipe_down(d)):
             break
         previous = rows
@@ -1815,29 +1826,42 @@ def _scan_chapters(d, progress, max_scroll, reverse=False):
     raise ChapterNavigationError("章节扫描次数已达上限，不视为全部完成")
 
 
-def _all_courses(d):
+def _all_courses(d, *, from_top=False):
     xml = d.dump_hierarchy()
     verify_header(ET.fromstring(xml))
     nodes, parents = _navigation_tree(xml)
     filters = _navigation_match(nodes, resource_id="courseFilters")
+    if from_top and filters is None:
+        _scroll_course_edge(d, bottom=False)
+        xml = d.dump_hierarchy()
+        verify_header(ET.fromstring(xml))
+        nodes, parents = _navigation_tree(xml)
+        filters = _navigation_match(nodes, resource_id="courseFilters")
     if filters is not None:
         all_tab = _navigation_match([n for n in filters.iter('node') if n in nodes], label="全部")
         if all_tab is None or not _node_within_ancestors(all_tab, parents):
             raise ChapterNavigationError("不能确认全部课程筛选")
         tap(d, *_node_center(all_tab))
-        time.sleep(.7)
-        xml = d.dump_hierarchy()
+        for _ in range(4):
+            time.sleep(.7)
+            xml = d.dump_hierarchy()
+            verify_header(ET.fromstring(xml))
+            rows = chapter_snapshot(xml, details=True)[1]
+            if rows and all(row[2] is not None for row in rows):
+                return True
+        raise ChapterNavigationError("课程或评分进度尚未就绪")
     rows = chapter_snapshot(xml, details=True)[1]
-    if not rows or (filters is not None and any(row[2] is None for row in rows)):
+    if not rows:
         raise ChapterNavigationError("课程或评分进度尚未就绪")
     return any(row[2] is not None for row in rows)
 
 
-def _rated_pages(d, max_scroll, from_bottom):
+def _rated_pages(d, max_scroll, from_bottom, refresh_title=None):
     previous = None
     for step in range(max_scroll + 1):
         xml = d.dump_hierarchy()
-        verify_header(ET.fromstring(xml))
+        root = ET.fromstring(xml)
+        verify_header(root)
         _, rows = chapter_snapshot(xml, details=True)
         if not rows or any(row[2] is None for row in rows):
             raise ChapterNavigationError("评分进度不完整")
@@ -1845,6 +1869,12 @@ def _rated_pages(d, max_scroll, from_bottom):
             return
         if previous and not ({r[0] for r in rows} & {r[0] for r in previous}):
             raise ChapterNavigationError("滚动后章节不连续，重新定位")
+        if refresh_title and any(_norm_title(r[0]) == _norm_title(refresh_title) for r in rows):
+            # The return to the list can resume below the chapter just practised.
+            page = course_ui.RatingScan(RUN_USER)
+            page.add(root)
+            page.continuous = False
+            page.save(RUN_LEDGER, log)
         yield rows
         previous = rows
         if step == max_scroll or not (swipe_down(d) if from_bottom else swipe_up(d)):
@@ -1930,7 +1960,7 @@ def _rated_target(d, progress, max_scroll):
 def enter_chapter(d, progress: dict, max_scroll=100) -> Optional[str]:
     if not goto_course_list(d):
         raise ChapterNavigationError("未确认课程列表")
-    rated = _all_courses(d)
+    rated = _all_courses(d, from_top=RUN_LEDGER is not None and not RUN_LEDGER.has_inventory)
     if FARM_MODE or NO_SCORE or not rated:
         progress.pop("rating_phase", None)
         return _scan_chapters(d, progress, max_scroll, reverse=REVERSE_ORDER and not FARM_MODE)
@@ -2573,11 +2603,84 @@ def _chapter_rating(d, title):
     if not goto_course_list(d) or not _all_courses(d):
         raise ChapterNavigationError("返回列表后无法核对本章评分")
     _scroll_course_edge(d, bottom=True)
-    for rows in _rated_pages(d, 100, True):
+    for rows in _rated_pages(d, 100, True, refresh_title=title):
         matches = [(scored, total) for name, _, scored, total in rows if _norm_title(name) == _norm_title(title)]
         if len(matches) == 1:
             return matches[0]
     raise ChapterNavigationError("返回列表后无法找到本章")
+
+
+def _sync_list(d, *, after_quota=False):
+    """Only navigate inside the verified mini program. Never enter a lesson."""
+    root = ET.fromstring(d.dump_hierarchy())
+    verify_header(root)
+    if not RUN_USER or course_ui.user_id(root) != RUN_USER:
+        raise AccountUnconfirmed("未能确认账号，请打开小程序主页")
+    if not after_quota and (course_ui.field(root, "session") is not None or (
+            course_ui.field(root, "courseList") is None and course_ui.field(root, "home") is None)):
+        raise ChapterNavigationError("请先回到 LingoSpeak 主页或练习列表")
+    if course_ui.field(root, "courseList") is None:
+        if not click_bottom_tab(d):
+            raise ChapterNavigationError("未找到练习入口")
+        for _ in range(8):
+            root = ET.fromstring(d.dump_hierarchy())
+            verify_header(root)
+            if course_ui.field(root, "courseList") is not None:
+                break
+            time.sleep(.4)
+        else:
+            raise ChapterNavigationError("未进入练习列表")
+    if not _all_courses(d, from_top=True):
+        raise ChapterNavigationError("当前课表没有已评分句数，请刷新小程序")
+    scan = _scroll_course_edge(d, max_swipes=40)
+    if not scan:
+        raise ChapterNavigationError("未能保存章节进度，请检查账号及课程列表")
+    return scan
+
+
+def sync_chapters(d):
+    """List-only worker: no audio, permission changes, XP runs or daily resets."""
+    global RUN_USER, RUN_LEDGER
+    root = ET.fromstring(d.dump_hierarchy())
+    home = course_ui.field(root, "home") is not None
+    if ((not home and course_ui.field(root, "courseList") is None)
+            or course_ui.field(root, "session") is not None
+            or course_ui.field(root, "headerUserId") is None or not course_ui.user_id(root)):
+        raise ChapterNavigationError("请先在设备上打开 LingoSpeak 主页或练习列表")
+    uid, _ = read_account(d)
+    if not uid or uid != course_ui.user_id(root):
+        raise AccountUnconfirmed("未能确认同一账号，请稍后重试")
+    RUN_USER = uid
+    RUN_LEDGER = RunLedger(os.environ.get("LINGO_DATA_DIR", Path(__file__).resolve().parent))
+    with RUN_LEDGER.chapter_sync(uid):
+        try:
+            for attempt in range(2):
+                try:
+                    scan = _sync_list(d)
+                    if scan.continuous or attempt:
+                        return {"ok": True, "userid": uid, "count": len(scan.ratings),
+                                "full": scan.continuous,
+                                "unrated": sum(n-s for s, n in scan.ratings.values())}
+                except (ChapterNavigationError, OSError, ET.ParseError):
+                    if attempt:
+                        raise
+                # A long-idle session can keep showing 进度暂不可用 after a tab change.
+                frame = ET.fromstring(d.dump_hierarchy())
+                verify_header(frame)
+                if (course_ui.user_id(frame) != uid or course_ui.field(frame, "session") is not None
+                        or (course_ui.field(frame, "courseList") is None and course_ui.field(frame, "home") is None)):
+                    raise AccountUnconfirmed("无法确认原账号及页面，已保留当前进度")
+                if any("进度暂不可用" in course_ui.label(n) for n in frame.iter('node')):
+                    if not reopen_scoring_session(d) or read_account(d)[0] != uid:
+                        raise AccountUnconfirmed("重新进入后未确认原账号，请手动刷新小程序")
+        finally:
+            if home:
+                try:
+                    frame = ET.fromstring(d.dump_hierarchy())
+                    if course_ui.user_id(frame) == uid and course_ui.field(frame, "courseList") is not None:
+                        click_bottom_tab(d, "主页")
+                except (OSError, ET.ParseError):
+                    log("未确认已回到主页")
 
 
 def practice_one_chapter(d, player: AudioPlayer, title: str, progress: dict) -> bool:
@@ -2963,6 +3066,15 @@ def main_loop(d):
         log(f"⚠️ 达到 {MAX_CHAPTER_ROUNDS} 轮上限退出，非评分刷满"
             f"（今日 {DAILY_SCORE_COUNT}/{MAX_DAILY_AI_SCORES}），页面可能持续无响应")
 
+    if (RUN_LEDGER is not None and stop_reason == "quota_full"
+            and DAILY_SCORE_COUNT >= MAX_DAILY_AI_SCORES > run_start["scores_before"]
+            and (progress.get("rating_phase") == "missing" or FARM_MODE)):
+        # The final allowance may have been used mid-chapter. Do not estimate
+        # the number of newly rated sentences from the number of submissions.
+        try:
+            _sync_list(d, after_quota=True)
+        except Exception as exc:
+            log(f"未能核对最后一章，保留上次统计：{exc}")
     xp_after = None if stop_reason in ("account_changed", "account_unconfirmed") else read_experience(d)
     if RUN_LEDGER is not None:
         RUN_LEDGER.finish(stop_reason or "正常完成",
@@ -3020,6 +3132,15 @@ def startup_permissions(model):
 
 
 if __name__ == "__main__":
+    if "--sync-chapters" in sys.argv:
+        try:
+            result = sync_chapters(u2.connect(DEVICE_ADDR))
+        except (AccountUnconfirmed, AccountChanged, ChapterNavigationError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        except Exception:
+            result = {"ok": False, "error": "同步失败，请检查设备连接、账号占用和小程序页面"}
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        sys.exit(0 if result["ok"] else 1)
     if not DEVICE_ADDR:
         raise SystemExit("请从工作台选择设备")
     clean_old_debug_screenshots()

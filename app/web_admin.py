@@ -31,6 +31,8 @@ START_LOCK = threading.Lock()
 SCHEDULE_LOCK = threading.Lock()
 DRAINING = threading.Event()
 UPDATE_STATE = None
+CHAPTER_JOB = None
+CHAPTER_RESULT = None
 WORKER = os.environ.get("LINGO_WORKER_PYTHON") or sys.executable
 DEFAULT_TIMING = {"play": 300, "next": 300, "entry": 800}
 
@@ -362,7 +364,9 @@ def active_tasks(processes=None, conf=None):
     processes = lingo_processes() if processes is None else processes
     rows = {r['pid']: r['command'] for r in processes}
     conf = load_conf() if conf is None else conf
-    return [t for t in conf.get('managed_tasks', [])
+    sync = CHAPTER_JOB
+    tasks = [*conf.get('managed_tasks', []), *([sync] if sync else [])]
+    return [t for t in tasks
             if str(t['pid']) in rows and t['run_token'] in rows[str(t['pid'])]]
 
 
@@ -428,11 +432,73 @@ def log_dev_info(name):
     return out
 
 
+def _finish_chapter_sync(proc, token):
+    """Wait on the process, independent of the browser and proxy request deadline."""
+    global CHAPTER_JOB, CHAPTER_RESULT
+    result = {"ok": False, "error": "同步未完成，请检查设备和小程序后重试"}
+    try:
+        out, _ = proc.communicate(timeout=110)
+        payload = json.loads(out.splitlines()[-1])
+        if isinstance(payload, dict) and payload.get("ok") == (proc.returncode == 0):
+            result = payload
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        result["error"] = "同步超时，已保留上次核对的进度"
+    except (OSError, IndexError, ValueError):
+        pass
+    finally:
+        CHAPTER_RESULT = {"run_token": token, **result}
+        CHAPTER_JOB = None
+        SCHEDULE_LOCK.release()
+
+
+def sync_chapters(device):
+    """Reserve the scheduler until the list worker exits. Never queue a stale request."""
+    global CHAPTER_JOB, CHAPTER_RESULT
+    if not SCHEDULE_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "正在调度任务或同步章节，请稍后重试"}
+    started = False
+    try:
+        with START_LOCK:
+            if DRAINING.is_set() or lingo_processes():
+                return {"ok": False, "error": "请等当前任务结束后再同步章节"}
+            if not device or not any(d["serial"] == device and d["state"] == "device"
+                                     for d in adb_devices()["devices"]):
+                return {"ok": False, "error": "请选择在线设备"}
+            token = str(time.time_ns())
+            proc = subprocess.Popen(
+                [WORKER, "-B", "-X", "utf8", str(APP_DIR / "test.py"),
+                 "--run-token", token, "--sync-chapters"],
+                cwd=str(BASE_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, creationflags=0x08000000 if os.name == "nt" else 0,
+                env={**os.environ, "LINGO_DEVICE": device, "LINGO_RUN_TOKEN": token,
+                     "LINGO_RESET_DAILY": "0", "LINGO_FARM": "0", "PYTHONUTF8": "1"})
+            CHAPTER_JOB = {"pid": proc.pid, "device": device, "run_token": token, "mode": "chapter_sync"}
+            CHAPTER_RESULT = {"run_token": token}
+            try:
+                threading.Thread(target=_finish_chapter_sync, args=(proc, token), daemon=True).start()
+            except RuntimeError:
+                proc.kill()
+                proc.communicate()
+                CHAPTER_JOB = CHAPTER_RESULT = None
+                raise
+            started = True
+            return {"ok": True, "run_token": token}
+    except (OSError, RuntimeError):
+        return {"ok": False, "error": "无法启动章节同步，请稍后重试"}
+    finally:
+        if not started:
+            SCHEDULE_LOCK.release()
+
+
 def start_lingo(device=None, reset_daily=False, device_wait=None, mode="reading", target_xp=None,
                 daily_key=None):
     with START_LOCK:
         if DRAINING.is_set():
             return {"ok": False, "error": "工作台正在重启，请稍后重试"}
+        if CHAPTER_JOB:
+            return {"ok": False, "error": "正在同步章节，请稍后重试"}
         return _start_lingo(device, reset_daily, device_wait, mode, target_xp, daily_key)
 
 
@@ -1015,6 +1081,7 @@ class Handler(BaseHTTPRequestHandler):
             if tasks:
                 mode = tasks[0]["mode"]
             self._json({"running": bool(pids), "pids": pids, "tasks": tasks,
+                        "chapter_sync": CHAPTER_RESULT,
                         "updates": UPDATE_STATE,
                         "proxy": self.proxy_settings,
                         "preferences": console_preferences(conf),
@@ -1058,7 +1125,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         body = self._read_body()
-        if u.path == "/api/preferences":
+        if u.path == "/api/chapters/sync":
+            self._json(sync_chapters(body.get("device") if isinstance(body, dict) else None))
+        elif u.path == "/api/preferences":
             self._json(save_preferences(body))
         elif u.path == "/api/connect":
             r = adb_connect(body.get("addr"))

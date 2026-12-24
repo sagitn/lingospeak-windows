@@ -1,4 +1,4 @@
-"""Read a single LingoSpeak accessibility snapshot. Never cache button coordinates."""
+"""Read LingoSpeak accessibility snapshots. Never cache button coordinates."""
 import re
 from typing import NamedTuple
 from xml.etree.ElementTree import Element
@@ -88,6 +88,70 @@ def course(card, visible=None):
     if '已评分' in row and not rating:
         return None
     return Course(title, total, button, int(rating[1]) if rating else None)
+
+
+def all_selected(root):
+    filters = field(root, 'courseFilters')
+    return filters is not None and any(
+        label(n) == '全部' and 'true' in (n.get('checked'), n.get('selected'))
+        for n in filters.iter('node'))
+
+
+class RatingScan:
+    """One forward pass. Retain only counts from a single verified UI account."""
+
+    def __init__(self, userid):
+        self.userid = userid
+        self.ratings = {}
+        self.continuous = False
+        self.valid = bool(userid)
+        self.previous = []
+
+    def add(self, root):
+        if not self.valid:
+            return
+        listing = field(root, 'courseList')
+        if (listing is None or user_id(root) != self.userid or field(root, 'headerUserId') is None
+                or any(sum(n.get('resource-id') == name for n in root.iter('node')) != 1
+                       for name in ('headerUserId', 'courseList'))):
+            self.valid = False
+            return
+        if not self.ratings:
+            self.continuous = all_selected(root)
+        elif field(root, 'courseFilters') is not None and not all_selected(root):
+            self.continuous = False
+        page = []
+        for card in listing:
+            row = course(card)
+            if (row is None or row.scored is None or card.get('visible-to-user') == 'false'
+                    or card.get('package', 'com.tencent.wework') != 'com.tencent.wework'):
+                self.continuous = False
+                continue
+            pair = row.scored, row.total
+            if row.title in page or self.ratings.get(row.title, pair) != pair:
+                self.valid = False
+                return
+            # WebView preserves the child index even when earlier cards are offscreen.
+            if row.title not in self.ratings and card.get('index', str(len(self.ratings))) != str(len(self.ratings)):
+                self.continuous = False
+            page.append(row.title)
+            self.ratings[row.title] = pair
+        if self.previous:
+            overlap = sum(t in self.previous for t in page)
+            if not overlap or self.previous[-overlap:] != page[:overlap]:
+                self.continuous = False
+        self.previous = page
+
+    def save(self, ledger, log):
+        """Called only after the bottom was confirmed. Reporting is optional for workers."""
+        if not self.valid or not self.ratings or ledger is None:
+            return False
+        try:
+            ledger.save_chapters(self.userid, self.ratings, full=self.continuous)
+        except Exception as exc:
+            log(f'章节统计保存失败，下次扫描重试：{type(exc).__name__}')
+            return False
+        return True
 
 
 def dismiss_button(panel, visible):
