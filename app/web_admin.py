@@ -28,6 +28,10 @@ PORT = int(os.environ.get("LINGO_WEB_PORT", "19292"))
 START_LOG_GLOB = "run_web_*.log"
 CONF_LOCK = threading.RLock()
 START_LOCK = threading.Lock()
+SCHEDULE_LOCK = threading.Lock()
+DRAINING = threading.Event()
+UPDATE_STATE = None
+WORKER = os.environ.get("LINGO_WORKER_PYTHON") or sys.executable
 DEFAULT_TIMING = {"play": 300, "next": 300, "entry": 800}
 
 
@@ -53,7 +57,7 @@ def run_cmd(args, timeout=20):
     try:
         r = subprocess.run(args, capture_output=True, text=True,
                            encoding=OEM_CP, errors="replace", timeout=timeout,
-                           cwd=str(BASE_DIR))
+                           cwd=str(BASE_DIR), creationflags=0x08000000 if os.name == "nt" else 0)
         return ((r.stdout or "") + (r.stderr or "")).strip()
     except Exception as e:
         return f"__ERR__ {e}"
@@ -425,6 +429,8 @@ def log_dev_info(name):
 def start_lingo(device=None, reset_daily=False, device_wait=None, mode="reading", target_xp=None,
                 daily_key=None):
     with START_LOCK:
+        if DRAINING.is_set():
+            return {"ok": False, "error": "工作台正在重启，请稍后重试"}
         return _start_lingo(device, reset_daily, device_wait, mode, target_xp, daily_key)
 
 
@@ -467,11 +473,11 @@ def _start_lingo(device=None, reset_daily=False, device_wait=None, mode="reading
         env["LINGO_DEVICE_WAIT"] = str(int(device_wait))
     env.pop("WECOM_USER_ID", None)
     env["LINGO_RUN_TOKEN"] = run_token
-    command = [sys.executable, "-B", "-X", "utf8", str(APP_DIR / "test.py"), "--run-token", run_token]
+    command = [WORKER, "-B", "-X", "utf8", str(APP_DIR / "test.py"), "--run-token", run_token]
     output = None
     if mode in ("playback", "playback_forever"):
         output = str(BASE_DIR / "playback" / ("web_" + str(time.time_ns())))
-        command = [sys.executable, "-B", "-X", "utf8", str(APP_DIR / "playback/playback_runner.py"),
+        command = [WORKER, "-B", "-X", "utf8", str(APP_DIR / "playback/playback_runner.py"),
                    "--serial", addr, "--rounds", "1", "--output", output,
                    "--run-token", run_token]
         command += ["--live-timing", "--schedule-config", str(DEVICE_CONF)]
@@ -708,7 +714,10 @@ def daily_scheduler_loop():
     未勾选时维持旧行为（跑当前锁定设备，运行中则跳过）。"""
     while True:
         time.sleep(20)
+        SCHEDULE_LOCK.acquire()
         try:
+            if DRAINING.is_set():
+                return
             conf = load_conf()
             if not conf.get("daily_enabled"):
                 continue
@@ -810,6 +819,8 @@ def daily_scheduler_loop():
             run_daily_playback(devices)
         except Exception as e:
             log(f"⚠️ 每日调度异常: {e}")
+        finally:
+            SCHEDULE_LOCK.release()
 
 
 # ---------------- scrcpy 投屏 ----------------
@@ -887,7 +898,7 @@ def gpu_status(refresh=False):
     import time as _t
     if GPU_CACHE["data"] is not None and not refresh and _t.time() - GPU_CACHE["ts"] < 600:
         return GPU_CACHE["data"]
-    out = run_cmd([sys.executable, "-B", "-X", "utf8", APP_DIR / "gpu_probe.py"], 120)
+    out = run_cmd([WORKER, "-B", "-X", "utf8", APP_DIR / "gpu_probe.py"], 120)
     try:
         data = json.loads(out.splitlines()[-1])
     except Exception:
@@ -1000,6 +1011,7 @@ class Handler(BaseHTTPRequestHandler):
             if tasks:
                 mode = tasks[0]["mode"]
             self._json({"running": bool(pids), "pids": pids, "tasks": tasks,
+                        "updates": UPDATE_STATE,
                         "preferences": console_preferences(conf),
                         "devices": online, "remarks": adb.get("remarks", {}), "adb_error": adb.get("error"),
                         "device": device, "log": conf.get("log"),
@@ -1091,11 +1103,13 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/farm":
             conf = save_conf({"farm_mode": bool(body.get("on"))})
             farm = bool(conf.get("farm_mode", False))
-            try:
-                (BASE_DIR / "mode_config.json").write_text(
-                    json.dumps({"farm_mode": farm}), encoding="utf-8")
-            except OSError:
-                pass
+            for target in (BASE_DIR / "mode_config.json", os.environ.get("LINGO_SHARED_MODE")):
+                if target:
+                    try:
+                        Path(target).write_text(
+                            json.dumps({"farm_mode": farm}), encoding="utf-8")
+                    except OSError:
+                        pass
             self._json({"ok": True, "farm_mode": farm})
         else:
             self._json({"error": "not found"}, 404)

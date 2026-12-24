@@ -79,7 +79,13 @@ nav a[aria-current]::after { content:""; position:absolute; bottom:0; inset-inli
 .home-grid,.schedule-grid,.pair-grid { display:grid; gap:var(--gap); grid-template-columns:minmax(0,1.86fr) minmax(315px,1fr) }
 .schedule-grid { grid-template-columns:minmax(310px,1fr) minmax(0,1.55fr); align-items:start }
 .pair-grid { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start }
-footer { color:var(--sub); display:flex; justify-content:space-between; flex-wrap:wrap; font-size:12px; padding:22px 3px 32px }
+footer { color:var(--sub); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px 12px; font-size:12px; padding:22px 3px 32px }
+#version { min-height:36px; font-size:13px }
+#updateMessage { margin:0 0 20px; padding:14px 16px; border-radius:12px; background:var(--soft); color:var(--ink); font-weight:550 }
+#updates dl { margin-bottom:18px; gap:12px }
+#updates small { line-height:1.7 }
+#updates .dialog-foot button { flex:1; padding-inline:8px }
+#rollbackUpdate { min-height:36px }
 /* The dashboard banner keeps its counters in the document, separate from the illustration. */
 .sky { border-radius:var(--round); background:linear-gradient(111deg,#e3f3ff 1%,#d4eeff 45%,#a8dafa 100%); position:relative; isolation:isolate; overflow:hidden; color:#3b5a79 }
 .sky-art { position:absolute; height:100%; right:0; bottom:0; z-index:-1; pointer-events:none }
@@ -292,6 +298,7 @@ pre { white-space:pre-wrap; word-break:break-word; font:13px/1.9 "SFMono-Regular
   .pick .ico { width:24px }
 }
 @media (max-width:680px) {
+  #version { order:-1; flex-basis:100%; justify-content:flex-start }
   :root { --gap:14px; --round:16px; --pad:17px }
   .wrap { width:calc(100% - 28px) }
   .bar { gap:6px }

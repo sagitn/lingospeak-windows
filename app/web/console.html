@@ -191,9 +191,24 @@
         <details><summary>技术详情 · 堆栈与警告</summary><pre id="logdetails"></pre></details>
       </article>
     </section>
-    <footer><span id="host"></span><span id="synced"></span></footer>
+    <footer><span id="host"></span><button id="version" class="link" data-open="updates" hidden></button><span id="synced"></span></footer>
   </main>
 
+  <dialog id="updates" aria-labelledby="updatesTitle">
+    <div class="row"><h2 id="updatesTitle" data-i="refresh">版本与更新</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
+    <p id="updateMessage" role="status"></p>
+    <dl>
+      <dt>当前版本</dt><dd id="localVersion"></dd>
+      <dt>线上版本</dt><dd id="remoteVersion"></dd>
+      <dt>上次检查</dt><dd id="lastCheck"></dd>
+    </dl>
+    <small id="updatePolicy"></small>
+    <div class="row dialog-foot">
+      <button id="checkUpdate" class="secondary">检查更新</button>
+      <button id="applyUpdate" class="primary">立即更新</button>
+    </div>
+    <button id="rollbackUpdate" class="text wide" hidden></button>
+  </dialog>
   <dialog id="reading" aria-labelledby="readingTitle">
     <div class="row"><h2 id="readingTitle">读课设置</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
     <label class="option"><span>高分模式<small>仅练习 Beginner 1。得分超过 90 后锁题，连续两次未达标换句。与普通模式共用每日评分额度。</small></span><input type="checkbox" switch id="farmExtra"></label>

@@ -653,7 +653,57 @@ def click_mini_entry(d, wait=MINI_PROGRAM_LAUNCH_WAIT) -> bool:
         return False
     if not open_workbench(d):
         return False
-    return click_element(d, wait=wait, textContains=TEXT_MINI_ENTRY)
+    return _launch_from_workbench(d, wait=wait)
+
+
+def _launch_from_workbench(d, wait=MINI_PROGRAM_LAUNCH_WAIT):
+    """A successful tap command is not evidence of a successful launch."""
+    deadline = time.monotonic() + 38.5
+    attempts = 0
+    next_attempt = 0
+    stable_since = None
+    while time.monotonic() < deadline:
+        before = time.monotonic()
+        try:
+            root = ET.fromstring(d.dump_hierarchy())
+            focus = d.shell("dumpsys window | grep mCurrentFocus").output or ""
+        except (OSError, ET.ParseError):
+            stable_since = None
+            time.sleep(.5)
+            continue
+        now = time.monotonic()
+        entry = course_ui.workbench_entry(root)
+        if APP_PACKAGE + "/" not in focus or now - before > 2:
+            stable_since = None
+        elif any(course_ui.field(root, rid) is not None for rid in
+                 ("appRoot", "headerUserId", "headerXp", "courseList", "session")):
+            if entry is None or "JsWebActivity" in focus:
+                log("✅ 已确认进入小程序，等待账号和经验稳定")
+                return True
+        elif "JsWebActivity" in focus or entry is None:
+            # While a WebView is loading, never tap a workbench node underneath.
+            stable_since = None
+        else:
+            parents = {c: p for p in root.iter() for c in p}
+            if (entry.get("enabled") == "false" or not _node_bounds(entry)
+                    or not _node_within_ancestors(entry, parents)):
+                stable_since = None
+            elif stable_since is None:
+                stable_since = now
+            elif now >= next_attempt and now - stable_since >= .7:
+                if attempts == 3:
+                    break
+                attempts += 1
+                log(f"📲 仍在工作台，重新定位并点击小程序入口（{attempts}/3）")
+                try:
+                    tap(d, *_node_center(entry))
+                except OSError:
+                    log("⚠️ 入口点击响应丢失，先确认页面")
+                stable_since = None
+                next_attempt = time.monotonic() + max(3, wait)
+        time.sleep(.3)
+    log("⚠️ 未确认进入小程序，保留进度")
+    return False
 
 
 def lock_landscape(d):
@@ -669,7 +719,11 @@ def lock_landscape(d):
                     + (d.shell(f"settings put system user_rotation {rot}").output or ""))
         out = _put()
         if "SecurityException" in out:
-            log("请手动设置屏幕方向")
+            if os.environ.get("LINGO_RESTORE_ROTATION") == "1":
+                d.shell('su -c "appops set com.android.shell android:write_settings allow"')
+                out = _put()
+            else:
+                log("请手动设置屏幕方向")
         ok = (d.shell("settings get system accelerometer_rotation").output
               or "").strip() == "0"
         log("🔒 已硬锁" + ("横屏" if FORCE_LANDSCAPE else "竖屏")
@@ -788,10 +842,8 @@ def reopen_scoring_session(d):
                             or not _node_within_ancestors(entry, parents)):
                         break
                     log(f"♻️ 系统返回 {backs} 次，已确认退出小程序，从工作台重新进入")
-                    tap(d, *_node_center(entry))
                     MIC_PERMISSION_OK["confirmed"] = False
-                    time.sleep(MINI_PROGRAM_LAUNCH_WAIT)
-                    return True
+                    return _launch_from_workbench(d)
                 if not opened_tab:
                     opened_tab = True
                     open_workbench(d)
@@ -1174,9 +1226,16 @@ class AccountChanged(Exception):
     pass
 
 
+class AccountUnconfirmed(Exception):
+    pass
+
+
 def verify_header(root):
     if RUN_USER and course_ui.field(root, 'headerUserId') is not None:
-        if course_ui.user_id(root) != RUN_USER:
+        uid = course_ui.user_id(root)
+        if not uid:
+            raise AccountUnconfirmed('右上角账号尚未就绪，保留进度')
+        if uid != RUN_USER:
             raise AccountChanged('右上角 UI 与启动账号不符，停止读课')
 
 
@@ -2544,7 +2603,7 @@ def practice_one_chapter(d, player: AudioPlayer, title: str, progress: dict) -> 
                 recording_reopens += 1
             log(f"♻️ {e}，重新进入小程序，保留本章进度：{title}")
             if not reopen_scoring_session(d):
-                raise ScorePending("无法确认小程序已重新打开，已保留本章进度")
+                raise AccountUnconfirmed("未确认小程序重新打开，已保留本章进度")
             score_restart = True
             at_end = isinstance(e, ScoreRecoveryNeeded) and e.last_card
         except NextDisabled:
@@ -2562,8 +2621,10 @@ def practice_one_chapter(d, player: AudioPlayer, title: str, progress: dict) -> 
                 raise ChapterNavigationError("重开小程序失败")
         if not at_end or score_restart:
             uid, _ = read_account(d)
-            if not uid or uid != RUN_USER:
-                raise AccountChanged("重进后无法确认原 UI，停止读课")
+            if not uid:
+                raise AccountUnconfirmed("重进后未读取到稳定的账号和经验，已保留本章进度")
+            if uid != RUN_USER:
+                raise AccountChanged("重进后账号与启动时不同，停止读课")
             if not progress.get("rating_phase"):
                 # 旧课表和高分模式沿用各自的选章逻辑和进度文件。
                 if enter_chapter(d, progress) != title:
@@ -2859,6 +2920,11 @@ def main_loop(d):
             save_progress(progress)
             stop_reason = "score_pending"
             break
+        except AccountUnconfirmed as e:
+            log(f"🛑 {e}")
+            save_progress(progress)
+            stop_reason = "account_unconfirmed"
+            break
         except AccountChanged as e:
             log(f"🛑 {e}")
             stop_reason = "account_changed"
@@ -2897,7 +2963,7 @@ def main_loop(d):
         log(f"⚠️ 达到 {MAX_CHAPTER_ROUNDS} 轮上限退出，非评分刷满"
             f"（今日 {DAILY_SCORE_COUNT}/{MAX_DAILY_AI_SCORES}），页面可能持续无响应")
 
-    xp_after = None if stop_reason == "account_changed" else read_experience(d)
+    xp_after = None if stop_reason in ("account_changed", "account_unconfirmed") else read_experience(d)
     if RUN_LEDGER is not None:
         RUN_LEDGER.finish(stop_reason or "正常完成",
                           confirmed=xp_after is not None and stop_reason != "score_pending")
@@ -2945,7 +3011,12 @@ def clean_old_debug_screenshots():
 
 
 def startup_permissions(model):
-    return ("android.permission.RECORD_AUDIO",)
+    mic = "android.permission.RECORD_AUDIO"
+    if os.environ.get("LINGO_LEGACY_PERMISSIONS") != "1":
+        return (mic,)
+    return (mic, "android.permission.READ_MEDIA_IMAGES",
+            "android.permission.READ_MEDIA_VIDEO", "android.permission.READ_MEDIA_AUDIO",
+            "android.permission.READ_CONTACTS")
 
 
 if __name__ == "__main__":

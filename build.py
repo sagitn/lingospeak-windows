@@ -74,9 +74,10 @@ def sign(data, key):
 
 def compile_stub(root, path):
     csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    subprocess.run([csc, "/nologo", "/optimize+", "/debug-", "/platform:x64", "/target:exe",
-                    "/codepage:65001", "/r:System.IO.Compression.dll", "/out:" + str(path.resolve()),
-                    "Launcher.cs", "ReleaseKey.cs"], cwd=root, check=True)
+    subprocess.run([csc, "/nologo", "/optimize+", "/debug-", "/platform:x64", "/target:winexe",
+                    "/codepage:65001", "/r:System.IO.Compression.dll", "/r:System.Windows.Forms.dll",
+                    "/r:System.Drawing.dll", "/r:System.Web.Extensions.dll", "/r:Microsoft.CSharp.dll",
+                    "/out:" + str(path.resolve()), "Launcher.cs", "Tray.cs", "ReleaseKey.cs"], cwd=root, check=True)
 
 
 def pack(root, cache, stub, exe, version=None, key=None):

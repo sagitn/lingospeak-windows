@@ -4,6 +4,7 @@
 !/README.md
 !/build.py
 !/Launcher.cs
+!/Tray.cs
 !/ReleaseKey.cs
 !/deps.json
 !/stable.txt

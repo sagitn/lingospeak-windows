@@ -14,7 +14,7 @@ using System.Text.RegularExpressions;
 [assembly: AssemblyTitle("LingoSpeak")]
 [assembly: AssemblyProduct("LingoSpeak for Windows")]
 
-internal static class Launcher {
+internal static partial class Launcher {
     const string Repo = "sagitn/lingospeak-windows";
     const string Raw = "https://raw.githubusercontent.com/" + Repo + "/";
     const int MaxIndex = 262144;
@@ -193,17 +193,25 @@ internal static class Launcher {
             Directory.Move(temp, v.Runtime);
         } finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
     }
-    static int Run(Release v, bool test, string[] args) {
+    static ProcessStartInfo Child(Release v, string extra) {
         string work = Path.Combine(Root, "data");
         Directory.CreateDirectory(work);
         string entry = Path.Combine(v.App, "desktop.py");
-        string extra = test ? " --self-test" :
-            (args.Contains("--lan") ? " --lan" : "") + (args.Contains("--no-browser") ? " --no-browser" : "");
-        var psi = new ProcessStartInfo(Path.Combine(v.Runtime, @"python\python.exe"),
-                    "-B -X utf8 \"" + entry + "\"" + extra) { WorkingDirectory=work, UseShellExecute=false };
-        using (var p = Process.Start(psi)) {
-            if (test && !p.WaitForExit(120000)) { p.Kill(); throw new TimeoutException("运行环境自检超时"); }
+        return new ProcessStartInfo(Path.Combine(v.Runtime, @"python\python.exe"),
+                    "-B -X utf8 \"" + entry + "\"" + extra) {
+            WorkingDirectory=work, UseShellExecute=false, CreateNoWindow=true,
+            RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true,
+            StandardOutputEncoding=Utf8, StandardErrorEncoding=Utf8
+        };
+    }
+    static int SelfTest(Release v) {
+        using (var p = Process.Start(Child(v, " --self-test"))) {
+            var output = p.StandardOutput.ReadToEndAsync();
+            var errors = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(120000)) { p.Kill(); throw new TimeoutException("运行环境自检超时"); }
             p.WaitForExit();
+            Console.Write(output.Result);
+            Console.Error.Write(errors.Result);
             return p.ExitCode;
         }
     }
@@ -212,7 +220,9 @@ internal static class Launcher {
             if (!Valid(Path.Combine(v.App, x.Name.Substring(4)), x))
                 throw new InvalidDataException("应用校验失败：" + x.Name);
     }
-    static void Activate(Release v, bool offline) {
+    static void Prepare(Release v, bool offline) {
+        Downloads = 0;
+        Bytes = 0;
         Console.WriteLine("准备版本 {0}", v.Number);
         InstallRuntime(v, offline);
         if (!Directory.Exists(v.App)) {
@@ -228,12 +238,19 @@ internal static class Launcher {
             } finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
         }
         CheckApp(v);
-        if (Run(v, true, new string[0]) != 0) throw new InvalidDataException("新版自检未通过");
+        if (SelfTest(v) != 0) throw new InvalidDataException("新版自检未通过");
+    }
+    static void Commit(Release v) {
         string next = Current + ".new";
         File.WriteAllBytes(next, v.Index);
         if (File.Exists(Current)) File.Replace(next, Current, Previous);
         else File.Move(next, Current);
         Console.WriteLine("已启用 {0}，联网下载 {1} 个文件，共 {2:N0} B。", v.Number, Downloads, Bytes);
+        Log("已启用 " + v.Number + "，下载 " + Downloads + " 个文件 / " + Bytes + " B");
+    }
+    static void Activate(Release v, bool offline) {
+        Prepare(v, offline);
+        Commit(v);
     }
     static int Start(string[] args) {
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
@@ -249,6 +266,7 @@ internal static class Launcher {
             if (v == null || !File.Exists(Previous)) throw new IOException("没有可回退的版本");
             var old = new Release(File.ReadAllBytes(Previous));
             if (old.Number >= v.Number) throw new IOException("已经回退");
+            if (old.Number < new Version(1,1,0)) throw new IOException("回退控制台版请使用对应的旧版 EXE");
             Activate(old, true);
             return 0;
         }
@@ -259,6 +277,7 @@ internal static class Launcher {
         if (check) {
             var candidate = Latest();
             Console.WriteLine("本机 {0}，线上 {1}。", v.Number, candidate.Number);
+            Log("本机 " + v.Number + "，线上 " + candidate.Number);
             return 0;
         }
         Version high = v.Number;
@@ -266,8 +285,15 @@ internal static class Launcher {
             var prev = new Release(File.ReadAllBytes(Previous));
             if (prev.Number > high) high = prev.Number;
         }
+        if (Seed.Number > high || v.Number < new Version(1,1,0)) {
+            Activate(Seed, true); v = Seed;
+            if (v.Number > high) high = v.Number;
+        }
+        if (Interactive(args)) {
+            CheckApp(v);
+            return RunTray(v, args, high);
+        }
         try {
-            if (Seed.Number > high) { Activate(Seed, true); v = Seed; high = v.Number; }
             if (!offline) {
                 Console.WriteLine("检查 GitHub 更新…");
                 var latest = Latest();
@@ -276,36 +302,47 @@ internal static class Launcher {
             }
         } catch (Exception ex) {
             Console.Error.WriteLine("更新未完成，保留 {0}：{1}", v.Number, ex.Message);
+            Log("更新未完成，保留 " + v.Number + "：" + ex.Message);
             if (args.Contains("--update")) return 2;
         }
         CheckApp(v);
         Console.WriteLine("LingoSpeak {0}", v.Number);
+        Log("LingoSpeak " + v.Number);
         if (args.Contains("--update")) return 0;
-        return Run(v, args.Contains("--self-test"), args);
+        return SelfTest(v);
     }
+    static bool Interactive(string[] args) {
+        return !args.Any(x => x=="--self-test" || x=="--check" || x=="--rollback" || x=="--update");
+    }
+    [STAThread]
     public static int Main(string[] args) {
-        Console.OutputEncoding = new UTF8Encoding(false);
+        // A Windows GUI process may have redirected pipes without a console.
+        Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), Utf8) { AutoFlush=true });
+        Console.SetError(new StreamWriter(Console.OpenStandardError(), Utf8) { AutoFlush=true });
         string exe = Assembly.GetExecutingAssembly().Location;
         Root = args.Contains("--portable") ? Path.Combine(Path.GetDirectoryName(exe), "LingoSpeak.local")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LingoSpeak");
         try {
             Directory.CreateDirectory(Root);
-            using (Bundle = File.OpenRead(exe))
-            using (var guard = new FileStream(Path.Combine(Root, "startup.lock"), FileMode.OpenOrCreate,
-                                               FileAccess.ReadWrite, FileShare.None)) {
-                int result = Start(args);
-                if (result != 0 && args.Length == 0) Pause();
-                return result;
+            if (Interactive(args) && SkipScheduled(args)) return 0;
+            FileStream file;
+            try {
+                file = new FileStream(Path.Combine(Root, "startup.lock"), FileMode.OpenOrCreate,
+                                      FileAccess.ReadWrite, FileShare.None);
+            } catch (IOException) {
+                if (!Interactive(args)) throw;
+                if (!args.Contains("--scheduled") && !args.Contains("--no-browser")) OpenPage();
+                return 0;
             }
+            using (file)
+            using (Bundle = File.OpenRead(exe))
+                return Start(args);
         } catch (Exception ex) {
             Console.Error.WriteLine("启动失败：{0}", ex.Message);
-            if (args.Length == 0) Pause();
+            Log("启动失败：" + ex.Message);
+            if (Interactive(args) && !args.Contains("--scheduled"))
+                System.Windows.Forms.MessageBox.Show(ex.Message, "LingoSpeak 启动失败");
             return 1;
         }
-    }
-    static void Pause() {
-        if (Console.IsInputRedirected) return;
-        Console.WriteLine("按回车退出。");
-        Console.ReadLine();
     }
 }

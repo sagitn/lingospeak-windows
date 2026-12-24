@@ -590,7 +590,7 @@ function saveQueue(devices) {
   });
 }
 const reasons={idle_rounds:'连续无评分',round_cap:'轮数上限',quota_full:'额度用尽',speaker_offline:'扬声器离线',
-  score_pending:'等待评分超时，结果未确认',account_changed:'账号已变化',
+  score_pending:'等待评分超时，结果未确认',account_changed:'账号已变化',account_unconfirmed:'未能确认原账号，已保留进度',
   user_terminated:'手动终止',process_died:'进程异常终止',device_gone:'设备失联',quota_before_start:'启动时额度已用尽',not_logged_in:'企微未登录'};
 function dailyResult(s,addr) {
   if (s.daily_last_fired!==s.today) return '';
@@ -837,6 +837,27 @@ function restoreControls(s,previous) {
   }
   if (typeof prefs.log_auto==='boolean' && prefs.log_auto!==logAuto) setLogAuto(prefs.log_auto);
 }
+function renderUpdates(u) {
+  $('version').hidden=!u;
+  if (!u) return;
+  $('version').textContent=`v${u.version} · ${u.pending?'等待更新':'版本与更新'}`;
+  $('updateMessage').textContent=u.message;
+  $('localVersion').textContent='v'+u.version;
+  $('remoteVersion').textContent=u.latest?'v'+u.latest:'尚未获取';
+  $('lastCheck').textContent=u.last_check || '尚未检查';
+  $('updatePolicy').textContent=(u.automatic?`启动时及每 ${u.interval} 分钟自动检查更新。`:'已关闭自动检查。')+
+    '更新通过验证后，工作台会在读课和播放结束后重启。';
+  $('checkUpdate').disabled=$('rollbackUpdate').disabled=u.busy;
+  $('applyUpdate').disabled=u.busy || !u.available;
+  $('rollbackUpdate').hidden=!u.previous || !['127.0.0.1','localhost'].includes(location.hostname);
+  $('rollbackUpdate').textContent='回退到 v'+u.previous;
+}
+for (const [id,action] of [['checkUpdate','check'],['applyUpdate','apply'],['rollbackUpdate','rollback']]) {
+  $(id).onclick=()=>change(async()=>{
+    await api('updates',{action});
+    notify(action==='rollback'?'请在本机确认回退':action==='check'?'已开始检查更新':'已请求更新');
+  });
+}
 function render(s) {
   const previous=statusData;
   statusData=s;
@@ -850,6 +871,7 @@ function render(s) {
   $('server').textContent='服务在线';
   $('server').className='status good';
   $('synced').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
+  renderUpdates(s.updates);
   showTiming(s.playback_ms);
   renderPicks();
   renderLive(s);
