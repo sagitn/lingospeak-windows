@@ -127,6 +127,7 @@ footer { color:var(--sub); display:flex; justify-content:space-between; align-it
 .pick[aria-pressed=true]:after { content:""; position:absolute; width:15px; height:15px; top:9px; right:9px; border-radius:50%; background:#2389fc }
 .pick[aria-pressed=true]:before { content:""; position:absolute; width:6px; height:3px; border-left:1.7px solid white; border-bottom:1.7px solid white; transform:rotate(-45deg); top:13.5px; right:12.6px; z-index:1 }
 .pick .cut { min-width:0 }
+.pick:disabled { opacity:1; border-style:dashed; box-shadow:none }
 .cut b,.cut small,.truncate { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .launch-foot { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-top:1px solid var(--rule); margin-top:auto; padding-top:20px; font-size:14px }
 #start { min-width:175px; min-height:45px; font-size:15px; gap:9px; margin-left:auto }
@@ -206,7 +207,9 @@ dd { text-align:right }
 #toast { position:fixed; z-index:5; left:50%; transform:translateX(-50%); bottom:28px; padding:12px 19px; border-radius:13px; background:#182f50; color:white; width:max-content; max-width:min(530px,90vw); font-size:14px; box-shadow:0 6px 28px #101d3833; pointer-events:none }
 dialog #toast { position:static; transform:none; max-width:100%; width:100%; margin-top:15px }
 #toast.error { background:#a72c3b }
-#warning { background:var(--red-bg); color:var(--red); padding:12px 18px; margin-top:18px; border-radius:12px }
+#warning,#adbNotice { padding:12px 18px; margin-top:18px; border-radius:12px }
+#warning { background:var(--red-bg); color:var(--red) }
+#adbNotice { background:var(--active); color:var(--body); font-size:14px; text-wrap:balance }
 /* Devices, schedule, statistics and log viewer */
 .device-row,.queue-row,.account { padding:20px 0; border-top:1px solid var(--rule) }
 .device-row:first-child,.queue-row:first-child,.account:first-child { margin-top:16px }

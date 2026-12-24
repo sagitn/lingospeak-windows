@@ -62,6 +62,9 @@ def run_cmd(args, timeout=20):
         r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            encoding=OEM_CP, errors="replace", timeout=timeout,
                            cwd=str(BASE_DIR), creationflags=0x08000000 if os.name == "nt" else 0)
+        if args[:2] == ["adb", "devices"]:
+            # The client can print the header before the server reports a failure.
+            return (r.stdout or "").strip() if getattr(r, "returncode", 0) == 0 else "__ERR__ adb devices"
         return ((r.stdout or "") + (r.stderr or "")).strip()
     except Exception as e:
         return f"__ERR__ {e}"
@@ -82,24 +85,25 @@ def adb_row(line):
 
 
 def adb_devices():
+    """Live scan for operations. An unsuccessful query is not an empty ADB list."""
     out = run_cmd(["adb", "devices", "-l"])
-    if out.startswith("__ERR__"):
-        return {"error": out, "devices": []}
+    lines = [line.strip() for line in out.splitlines()
+             if line.strip() and not line.lstrip().startswith("*")]
+    if not lines or lines[0] != "List of devices attached":
+        return {"error": "未能读取 ADB 设备列表", "devices": []}
     devs = []
-    for line in out.splitlines()[1:]:
-        line = line.strip()
-        if not line or line.startswith("List of") or line.startswith("*"):
-            # "* daemon not running..." 等提示行不是设备
-            continue
+    for line in lines[1:]:
         device = adb_row(line)
-        if device:
-            devs.append(device)
+        if not device or line.startswith(("adb:", "adb.exe:", "error:", "__ERR__")):
+            return {"error": "ADB 返回的设备列表不完整", "devices": []}
+        devs.append(device)
     identities = {d["serial"]: read_device_identity(d["serial"])
                   for d in devs if d["state"] == "device"}
     with CONF_LOCK:
         conf = load_conf()
         for d in devs:
             addr = d["serial"]
+            d["identity_verified"] = bool(identities.get(addr))
             d["identity"] = identities.get(addr) or conf.get("device_identities", {}).get(addr) or addr
         before = json.dumps(conf, sort_keys=True)
         for addr, identity in identities.items():
@@ -108,6 +112,83 @@ def adb_devices():
         if json.dumps(conf, sort_keys=True) != before:
             save_conf(conf)
     return {"devices": devs, "remarks": conf.get("device_remarks", {})}
+
+
+class DeviceDisplay:
+    """One on-demand scan for all viewers. Never use its snapshot to run a command."""
+
+    def __init__(self, wait=0.85, reuse=1.0):
+        self.wait = wait
+        self.reuse = reuse
+        self.lock = threading.Lock()
+        self.pending = None
+        self.expires = self.deadline = 0
+        self.last = {"devices": []}
+        self.checked_at = self.error = None
+        self.changed = False
+
+    def invalidate(self):
+        # A scan begun before an explicit connection change must not undo it.
+        with self.lock:
+            self.changed = True
+            self.expires = 0
+
+    def _scan(self, done):
+        result = {"error": "未能读取 ADB 设备列表"}
+        try:
+            for _ in range(2):
+                try:
+                    result = adb_devices()
+                except Exception as exc:
+                    log(f"设备列表查询异常：{type(exc).__name__}")
+                if not result.get("error") or DRAINING.is_set():
+                    break
+        finally:
+            with self.lock:
+                if not self.changed:
+                    now = time.monotonic()
+                    self.expires = now + self.reuse
+                    self.error = result.get("error")
+                    if not self.error:
+                        self.last = result
+                        self.checked_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                        # A slow result must reach the next five-second page refresh,
+                        # even if every scan takes longer than the HTTP wait budget.
+                        if now >= self.deadline:
+                            self.expires = max(self.expires, now + 6)
+                self.pending = None
+                done.set()
+
+    def get(self):
+        with self.lock:
+            now = time.monotonic()
+            if self.pending is None and now >= self.expires:
+                self.changed = False
+                self.pending = threading.Event()
+                self.deadline = now + self.wait
+                try:
+                    threading.Thread(target=self._scan, args=(self.pending,), daemon=True).start()
+                except RuntimeError:
+                    self.pending = None
+                    self.error = "暂时无法启动 ADB 查询"
+            done, deadline = self.pending, self.deadline
+        if done is not None:
+            # All viewers share the same deadline, including during a long server stall.
+            done.wait(max(0, deadline - time.monotonic()))
+        with self.lock:
+            pending = self.pending is not None or self.changed or bool(self.error)
+            result = {**self.last, "adb_pending": pending, "adb_checked_at": self.checked_at}
+            if pending:
+                result["devices"] = [dict(d, state="checking", last_state=d["state"],
+                                          identity_verified=False) for d in self.last["devices"]]
+                if self.error:
+                    result["error"] = self.error
+            else:
+                self.expires = min(self.expires, time.monotonic() + self.reuse)
+            return result
+
+
+DEVICE_DISPLAY = DeviceDisplay()
 
 
 def read_device_identity(addr):
@@ -197,7 +278,10 @@ def daily_view(conf, devices):
 
 
 def connect_daily_device(key):
-    devices = adb_devices().get("devices", [])
+    scan = adb_devices()
+    if scan.get("error"):
+        return {"ok": False, "error": scan["error"], "retry_adb": True}
+    devices = scan["devices"]
     conf = load_conf()
     key = daily_key(conf, key)
     addr = online_daily_address(conf, key, devices)
@@ -247,6 +331,7 @@ def adb_connect(addr):
         return {"ok": online, "addr": addr,
                 "output": "设备在线" if online else "设备不在线，请检查连接与调试授权"}
     out = run_cmd(["adb", "connect", addr], 25)
+    DEVICE_DISPLAY.invalidate()
     ok = ("connected" in out.lower() and "cannot" not in out.lower()
           and "failed" not in out.lower()) or "already connected" in out.lower()
     return {"ok": ok, "addr": addr, "output": out}
@@ -258,6 +343,7 @@ def adb_pair(addr, code):
     if not addr or not code:
         return {"ok": False, "error": "需要 IP:端口 和 配对码"}
     out = run_cmd(["adb", "pair", addr, code], 25)
+    DEVICE_DISPLAY.invalidate()
     ok = "successfully paired" in out.lower()
     return {"ok": ok, "addr": addr, "output": out}
 
@@ -265,6 +351,7 @@ def adb_pair(addr, code):
 def adb_disconnect(addr):
     addr = normalize_addr(addr)
     out = run_cmd(["adb", "disconnect", addr] if addr else ["adb", "disconnect"], 25)
+    DEVICE_DISPLAY.invalidate()
     return {"ok": True, "addr": addr, "output": out}
 
 
@@ -463,9 +550,17 @@ def sync_chapters(device):
         with START_LOCK:
             if DRAINING.is_set() or lingo_processes():
                 return {"ok": False, "error": "请等当前任务结束后再同步章节"}
-            if not device or not any(d["serial"] == device and d["state"] == "device"
-                                     for d in adb_devices()["devices"]):
+            if not device:
                 return {"ok": False, "error": "请选择在线设备"}
+            expected = load_conf().get("device_identities", {}).get(device)
+            scan = adb_devices()
+            if scan.get("error"):
+                return {"ok": False, "error": scan["error"]}
+            row = next((d for d in scan["devices"] if d["serial"] == device and d["state"] == "device"), None)
+            if not row:
+                return {"ok": False, "error": "请选择在线设备"}
+            if expected and (not row.get("identity_verified") or row["identity"] != expected):
+                return {"ok": False, "error": "无法确认设备身份，请刷新设备"}
             token = str(time.time_ns())
             proc = subprocess.Popen(
                 [WORKER, "-B", "-X", "utf8", str(APP_DIR / "test.py"),
@@ -522,7 +617,17 @@ def _start_lingo(device=None, reset_daily=False, device_wait=None, mode="reading
         return {"ok": False, "error": "请先选择设备"}
     rows = lingo_processes()
     tasks = active_tasks()
-    identity = read_device_identity(addr) or addr
+    expected = (daily_key[3:] if daily_key and daily_key.startswith("hw:")
+                else load_conf().get("device_identities", {}).get(addr))
+    identity = read_device_identity(addr)
+    if not identity:
+        # Some devices do not expose a hardware serial. Never substitute a stored
+        # identity, or start solely on the strength of a previous device list.
+        if expected or run_cmd(["adb", "-s", addr, "get-state"], 5) != "device":
+            return {"ok": False, "error": "暂时无法确认设备在线，请稍后重试", "retry_adb": True}
+        identity = addr
+    if expected and identity != expected:
+        return {"ok": False, "error": "设备身份已变化，请重新选择设备"}
     if rows:
         known = {str(t['pid']) for t in tasks}
         if mode != 'playback_forever' or any(r['pid'] not in known for r in rows):
@@ -761,6 +866,9 @@ def run_daily_playback(devices):
         connection = connect_daily_device(key)
         result = (start_lingo(device=connection["addr"], mode="playback_forever", daily_key=key)
                   if connection.get("ok") else connection)
+        if result.get("retry_adb"):
+            log("ADB 暂时不可用，保留待启动的定时播放")
+            continue
         with CONF_LOCK:
             conf = load_conf()
             started = list(dict.fromkeys((conf.get("daily_playback_started") or []) + [key]))
@@ -795,20 +903,24 @@ def daily_scheduler_loop():
                 continue
             if conf.get("daily_last_fired") != today:
                 stop_forever_tasks()
-            adb_devices()
+            if adb_devices().get("error"):
+                continue  # Leave today's queue intact until ADB can answer.
             conf = load_conf()
             devices = [d for d in (conf.get("daily_devices") or []) if d]
             if not devices:
                 if conf.get("daily_last_fired") == today:
                     run_daily_playback(conf.get("daily_tried", []))
                     continue
-                save_conf({"daily_last_fired": today})
                 pids, _ = lingo_pids()
                 if pids:
+                    save_conf({"daily_last_fired": today})
                     log(f"⏰ 每日定时 {daily_time}：读课已在运行，跳过")
                     continue
                 connection = connect_daily_device(conf.get("device") or "")
                 r = start_lingo(device=connection["addr"]) if connection.get("ok") else connection
+                if r.get("retry_adb"):
+                    continue
+                save_conf({"daily_last_fired": today})
                 log(f"⏰ 每日定时读课已自动启动: {r.get('device') or r.get('error')}"
                     if r.get("ok") else f"⚠️ 每日定时读课启动失败: {r.get('error')}")
                 if r.get("ok") and wait_lingo_done():
@@ -845,7 +957,9 @@ def daily_scheduler_loop():
                     idx += 1
                     continue
                 r = start_lingo(device=connection["addr"], daily_key=addr)
-                if r.get("ok"):
+                if r.get("retry_adb"):
+                    skipped.add(addr)
+                elif r.get("ok"):
                     log(f"⏰ 每日定时读课已自动启动: {addr}")
                     wait_lingo_done()
                     delta = record_daily_delta(addr, r.get("started_ts") or int(time.time()))
@@ -868,14 +982,13 @@ def daily_scheduler_loop():
                 time.sleep(300)
                 if not load_conf().get("daily_enabled"):
                     break
+                connection = connect_daily_device(addr)
+                r = (start_lingo(device=connection["addr"], device_wait=300, daily_key=addr)
+                     if connection.get("ok") else connection)
+                if r.get("retry_adb"):
+                    break
                 retried.add(addr)
                 save_conf({"daily_retried": sorted(retried)})
-                connection = connect_daily_device(addr)
-                if not connection.get("ok"):
-                    log(f"⚠️ {addr} 5 分钟后仍连接失败，今天跳过")
-                    save_conf({"daily_tried": tried + [addr]})
-                    continue
-                r = start_lingo(device=connection["addr"], device_wait=300, daily_key=addr)
                 if not r.get("ok"):
                     log(f"⚠️ 等待重试启动失败({addr}): {r.get('error')}")
                     save_conf({"daily_tried": tried + [addr]})
@@ -884,7 +997,8 @@ def daily_scheduler_loop():
                 wait_lingo_done()
                 record_daily_delta(addr, r.get("started_ts") or int(time.time()))
                 save_conf({"daily_tried": [d for d in (load_conf().get("daily_tried") or []) if d != addr] + [addr]})
-            run_daily_playback(devices)
+            if set(devices).issubset(load_conf().get("daily_tried", [])):
+                run_daily_playback(devices)
         except Exception as e:
             log(f"⚠️ 每日调度异常: {e}")
         finally:
@@ -936,7 +1050,10 @@ def scrcpy_control(action, body):
                 return {"ok": True, "message": "已关闭投屏" if selected else "投屏已关闭"}
             if action != "start":
                 return {"ok": False, "error": "未知投屏操作"}
-            devices = adb_devices()["devices"]
+            scan = adb_devices()
+            if scan.get("error"):
+                return {"ok": False, "error": scan["error"]}
+            devices = scan["devices"]
             device = next((d for d in devices if d["serial"] == serial and d["state"] == "device"), None)
             if not device:
                 return {"ok": False, "error": "设备已离线，请刷新设备"}
@@ -1062,9 +1179,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         elif u.path == "/api/devices":
-            self._json(adb_devices())
+            self._json(DEVICE_DISPLAY.get())
         elif u.path == "/api/status":
-            adb = adb_devices()
+            adb = DEVICE_DISPLAY.get()
             online = adb.get("devices", [])
             rows = lingo_processes()
             pids = [r["pid"] for r in rows]
@@ -1085,7 +1202,9 @@ class Handler(BaseHTTPRequestHandler):
                         "updates": UPDATE_STATE,
                         "proxy": self.proxy_settings,
                         "preferences": console_preferences(conf),
-                        "devices": online, "remarks": adb.get("remarks", {}), "adb_error": adb.get("error"),
+                        "devices": online, "remarks": conf.get("device_remarks", adb.get("remarks", {})),
+                        "adb_error": adb.get("error"), "adb_pending": adb["adb_pending"],
+                        "adb_checked_at": adb["adb_checked_at"],
                         "device": device, "log": conf.get("log"),
                         "force_landscape": conf.get("force_landscape", True),
                         "farm_mode": bool(conf.get("farm_mode", False)),
@@ -1192,7 +1311,7 @@ class Handler(BaseHTTPRequestHandler):
 def warm_device_models():
     """启动时缓存一次在线设备的市售名，使旧格式日志也能反查出设备名。"""
     try:
-        for d in adb_devices().get("devices", []):
+        for d in DEVICE_DISPLAY.get()["devices"]:
             if d.get("state") == "device":
                 device_tag(d["serial"])
     except Exception as e:

@@ -165,11 +165,12 @@ function devicesFor(s) {
     grouped.get(id).push(device);
   }
   return Array.from(grouped,([id,links])=>{
-    const connected=links.filter(d=>d.state==='device');
+    const connected=links.filter(d=>(s.adb_pending?d.last_state:d.state)==='device');
     const best=connected.find(d=>d.serial===s.device) || connected.find(d=>d.usb) || connected[0] || links[0];
     const name=links.map(d=>s.remarks[d.serial]).find(Boolean) || s.device_names?.[best.serial]?.label || best.model || best.serial;
     const tablet=/平板|tablet|SM[- ]?[TX]\d|OPD\d/i.test(name+' '+best.model);
-    return {id,links,name,online:connected.length>0,serial:best.serial,usb:best.usb,model:best.model,glyph:tablet?'tablet':'phone'};
+    return {id,links,name,online:!s.adb_pending && connected.length>0,recent:s.adb_pending && connected.length>0,
+      serial:best.serial,usb:best.usb,model:best.model,glyph:tablet?'tablet':'phone'};
   });
 }
 function selected(g) {
@@ -221,12 +222,14 @@ $('clearTarget').onclick=()=>{
 function syncSelection() {
   const picked=targets();
   all('#picks .pick').forEach(el=>{
-    el.setAttribute('aria-pressed',picked.some(g=>g.id===el.dataset.id));
+    const group=groups.find(g=>g.id===el.dataset.id);
+    el.setAttribute('aria-pressed',!!group && (forever()?selected(group):group.id===chosen));
   });
+  $('selectAll').disabled=!!statusData?.adb_pending;
   $('selectAll').textContent=picked.length && picked.length===groups.filter(g=>g.online).length?'清空':'全选';
   const busy = statusData?.running && (!forever() || !statusData.tasks.length ||
     statusData.tasks.some(t=>t.mode!=='playback_forever' || picked.some(g=>g.id===t.identity || g===byAddress(t.device))));
-  $('start').disabled=!statusData || busy || !picked.length || writing;
+  $('start').disabled=!statusData || statusData.adb_pending || busy || !picked.length || writing;
   const hint=$('launchHint');
   const count=groups.filter(g=>g.online).length;
   hint.textContent=busy?'所选设备或任务正在运行，请先停止对应任务。':
@@ -236,18 +239,20 @@ function syncSelection() {
 }
 let pickKey='';
 function renderPicks() {
-  const online=groups.filter(g=>g.online);
-  const key=JSON.stringify(online);
+  const online=groups.filter(g=>g.online || g.recent);
+  const key=JSON.stringify([online,statusData.adb_pending]);
   if (key!==pickKey) {
     pickKey=key;
     $('picks').replaceChildren(...online.map(g=>{
       const el=action(g.name,()=>selectDevice(g),'pick');
+      el.disabled=!g.online;
       el.dataset.id=g.id;
       el.title=[g.name,g.model,g.serial].join(' · ');
-      el.replaceChildren(icon(g.glyph),node('span','cut',node('b','',g.name),node('small','',g.usb?'USB 有线':'Wi-Fi 无线')));
+      el.replaceChildren(icon(g.glyph),node('span','cut',node('b','',g.name),node('small','',g.recent?'待确认':g.usb?'USB 有线':'Wi-Fi 无线')));
       return el;
     }));
-    if (!online.length) $('picks').append(action('连接第一台设备',()=>showConnection(),'secondary'));
+    if (!online.length) $('picks').append(statusData.adb_pending?empty('正在读取设备…'):
+      action('连接第一台设备',()=>showConnection(),'secondary'));
   }
   syncSelection();
 }
@@ -445,28 +450,32 @@ $('clearRemark').onclick=()=>saveRemark('');
 $('renameForm').onsubmit=e=>{ e.preventDefault(); saveRemark($('remark').value) };
 function renderDevices(s) {
   renderCast();
-  const key=JSON.stringify([groups,s.device]);
+  const key=JSON.stringify([groups,s.device,s.adb_pending]);
   if (devicesKey===key) return;
   devicesKey=key;
   $('devs').replaceChildren(...groups.map(g=>{
     const current=g.links.some(d=>d.serial===s.device);
-    const title=node('div','device-title',node('b','',g.name),action('修改备注',()=>rename(g),'icon-btn','edit'),
-      node('span','status '+(g.online?'good':''),g.online?'在线':'离线'));
+    const edit=action('修改备注',()=>rename(g),'icon-btn','edit');
+    edit.disabled=!!s.adb_pending;
+    const title=node('div','device-title',node('b','',g.name),edit,
+      node('span','status '+(g.online?'good':''),s.adb_pending?'待确认':g.online?'在线':'离线'));
     const head=node('div','row',node('span','device-icon',icon(g.glyph)),
       node('div','device-label',title,node('small','',g.model || g.id)));
-    head.append(current && g.online ? node('span','chip active','已选定') :
-      action(g.online?'选定':'重连',()=>connect(g.serial),'secondary'));
+    if (current && (g.online || s.adb_pending)) head.append(node('span','chip active','已选定'));
+    else if (!s.adb_pending) head.append(action(g.online?'选定':'重连',()=>connect(g.serial),'secondary'));
     const detail=node('details','',node('summary','',`连接方式 · ${g.links.length}`));
     for (const d of g.links) {
       const route=node('div','route row',node('span','',`${d.usb?'USB':'Wi-Fi'} · ${d.serial}`),
-        node('span','',d.state==='device'?'在线':d.state));
-      if (d.serial!==s.device || d.state!=='device') route.append(action(d.state==='device'?'使用此连接':'重连',()=>connect(d.serial),'link'));
-      if (!d.usb) route.append(action('断开',()=>disconnect(d.serial)));
+        node('span','',s.adb_pending?'待确认':d.state==='device'?'在线':d.state));
+      if (!s.adb_pending) {
+        if (d.serial!==s.device || d.state!=='device') route.append(action(d.state==='device'?'使用此连接':'重连',()=>connect(d.serial),'link'));
+        if (!d.usb) route.append(action('断开',()=>disconnect(d.serial)));
+      }
       detail.append(route);
     }
     return node('div','device-row',head,detail);
   }));
-  if (!groups.length) $('devs').append(empty('未发现设备，请连接 USB 或添加无线设备。'));
+  if (!groups.length) $('devs').append(empty(s.adb_pending?'正在读取设备…':'未发现设备，请连接 USB 或添加无线设备。'));
 }
 let casting=null, castKey='', castRequest=0, gpuRequest=false;
 function castDevices() {
@@ -495,7 +504,7 @@ function renderCast() {
     const button=action(label,()=>runCast(open?'stop':'start',[g]),open?'secondary on':'secondary');
     button.disabled=!casting || (!open && !g.online);
     button.setAttribute('aria-label',`${label}：${g.name}`);
-    const info=open ? `投屏中 · PID ${g.window.pid}` : g.online?'未投屏':'离线';
+    const info=open ? `投屏中 · PID ${g.window.pid}` : statusData?.adb_pending?'待确认':g.online?'未投屏':'离线';
     return node('div','row cast-row',node('div','inline',icon(g.glyph),
       node('div','',node('b','',g.name),node('small',open?'good':'',info))),button);
   }));
@@ -625,7 +634,7 @@ function renderSchedule(s) {
   $('queueCount').textContent=queue.length?`${queue.length} 台`:'跟随选定设备';
   $('queueHint').textContent=queue.length?'按勾选顺序逐台读课，可用箭头调整先后。':
     `未勾选时，使用当前选定设备：${displayName(s.device)}。`;
-  const key=JSON.stringify([groups,queue,fired,s.daily_tried,s.daily_deltas,s.daily_playback_results]);
+  const key=JSON.stringify([groups,queue,fired,s.daily_tried,s.daily_deltas,s.daily_playback_results,s.adb_pending]);
   if (queueKey===key) return;
   queueKey=key;
   const ordered=[...queue];
@@ -637,7 +646,7 @@ function renderSchedule(s) {
     checkbox.checked=idx!==-1;
     checkbox.onchange=()=>saveQueue(checkbox.checked?[...queue,addr]:queue.filter(d=>d!==addr));
     const label=node('span','',node('b','',(idx===-1?'':`${idx+1}. `)+displayName(addr)),
-      node('small','',[info?.online?'在线':'离线',dailyResult(s,addr)].filter(Boolean).join(' · ')));
+      node('small','',[s.adb_pending?'待确认':info?.online?'在线':'离线',dailyResult(s,addr)].filter(Boolean).join(' · ')));
     const row=node('div','queue-row row',node('label','',checkbox,label));
     for (const dir of [-1,1]) {
       const target=idx+dir;
@@ -671,9 +680,10 @@ function showRun(r) {
 let syncingChapters='';
 function chapterControls() {
   const busy=statusData?.running;
-  $('syncChapters').disabled=!!syncingChapters || !statusData;
+  $('syncChapters').disabled=!!syncingChapters || !statusData || statusData.adb_pending;
   $('syncChapters').lastChild.textContent=syncingChapters?'同步中…':'同步章节';
-  $('chapterSubmit').disabled=!!syncingChapters || busy || !$('chapterDevice').value;
+  const online=statusData?.devices.some(d=>d.serial===$('chapterDevice').value && d.state==='device');
+  $('chapterSubmit').disabled=!!syncingChapters || busy || !online;
   $('chapterDevice').disabled=!!syncingChapters;
   $('chapterSubmit').textContent=syncingChapters?'同步中…':'开始同步';
 }
@@ -1014,10 +1024,17 @@ function render(s) {
   all('.daily,.after,#farmchk,#flchk,#farmExtra,#dailyForm button').forEach(el=>el.disabled=false);
   groups=devicesFor(s);
   restoreControls(s,previous);
-  $('online').textContent=groups.filter(g=>g.online).length;
+  $('online').textContent=s.adb_pending?'—':groups.filter(g=>g.online).length;
   $('running').textContent=s.pids.length;
-  $('warning').hidden=!s.adb_error;
-  $('warning').textContent=s.adb_error?'无法读取 ADB 设备：'+s.adb_error:'';
+  $('warning').hidden=true;
+  const notice=$('adbNotice');
+  notice.hidden=!s.adb_pending;
+  if (s.adb_pending) {
+    const stamp=s.adb_checked_at;
+    const last=stamp?' · 上次确认 '+(stamp.startsWith(s.today)?stamp.slice(11):stamp):'';
+    const text=(s.adb_error?'ADB 暂时不可用，正在重试':'正在确认 ADB 设备')+last;
+    if (notice.textContent!==text) notice.textContent=text;
+  }
   $('server').textContent='服务在线';
   $('server').className='status good';
   $('synced').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
@@ -1047,6 +1064,7 @@ async function loadStatus() {
     $('server').textContent='连接异常';
     $('server').className='status bad';
     $('start').disabled=true;
+    $('adbNotice').hidden=true;
     $('warning').hidden=false;
     $('warning').textContent='未能更新状态，请检查服务后刷新。';
     console.error(err);
