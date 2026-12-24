@@ -22,6 +22,7 @@ import edge_tts
 import pygame
 from course_intro import recover_intro
 import course_ui
+import speech_tempo
 from run_ledger import RunLedger
 
 RUN_LEDGER = None
@@ -132,6 +133,7 @@ TAP_SETTLE = 1.5                    # 普通点击后等待
 CHAPTER_ENTER_WAIT = 5.0            # 进入章节后等待卡片出现
 MINI_PROGRAM_LAUNCH_WAIT = 8.0      # 打开小程序后等待
 AFTER_PLAY_DELAY = 0.5
+FAST_AFTER_PLAY_DELAY = 0.25
 RECORD_START_TIMEOUT = 5.0         # 等待本题按钮从准备中变成录音中
 RECORD_FINISH_TIMEOUT = 6.0        # 等待录音结束、回放和评分都可用
 RECORD_CHECK_INTERVAL = .2
@@ -319,6 +321,29 @@ def get_or_create_tts(text: str) -> Path:
 # ==============================
 # 播放器
 # ==============================
+def _scoring_audio(path):
+    """在按录音前处理本句。新生成与命中缓存的音频均按解码时长判断。"""
+    try:
+        original = pygame.mixer.Sound(str(path))
+        duration = original.get_length()
+        if duration < speech_tempo.MIN_SECONDS:
+            log(f"🔊 评分音频 {duration:.3f} 秒，原速")
+            return path, AFTER_PLAY_DELAY
+        if pygame.mixer.find_channel() is None:
+            raise RuntimeError("没有可用的变速播放声道")
+        hz, _, _ = pygame.mixer.get_init()
+        pcm = pygame.sndarray.array(original)
+        faster = pygame.sndarray.make_sound(speech_tempo.speed_up(pcm, hz))
+        if abs(faster.get_length() - duration / speech_tempo.SPEED) > .01:
+            raise ValueError("变速后的音频时长异常")
+        log(f"🔊 评分音频 {duration:.3f} → {faster.get_length():.3f} 秒，"
+            f"{speech_tempo.SPEED:.2f} 倍速，播完等待 {FAST_AFTER_PLAY_DELAY:.2f} 秒")
+        return faster, FAST_AFTER_PLAY_DELAY
+    except Exception as exc:
+        log(f"⚠️ 无法准备变速音频，本句原速播放：{exc}")
+        return path, AFTER_PLAY_DELAY
+
+
 class AudioPlayer:
     def __init__(self):
         self.inited = False
@@ -330,9 +355,16 @@ class AudioPlayer:
             self.inited = True
             log("🔊 pygame mixer 初始化完成")
 
-    def play_blocking(self, audio_path: Path):
+    def play_blocking(self, source):
         self.init()
-        pygame.mixer.music.load(str(audio_path))
+        if isinstance(source, pygame.mixer.Sound):
+            channel = source.play()
+            if channel is None:
+                raise RuntimeError("没有可用的播放声道")
+            while channel.get_busy():
+                time.sleep(.02)
+            return
+        pygame.mixer.music.load(str(source))
         pygame.mixer.music.play()
         while pygame.mixer.music.get_busy():
             time.sleep(0.1)
@@ -2567,6 +2599,7 @@ def answer_one_question(d, player: AudioPlayer, counter, progress: dict) -> Opti
     farm_low = 0
     expected = (title, q, counter)
     feedback = CardFeedback(expected)
+    prepared = None
     while True:
         if DAILY_SCORE_COUNT >= MAX_DAILY_AI_SCORES:
             raise ScoreCapReached(f"今日已达 {MAX_DAILY_AI_SCORES} 次上限")
@@ -2574,12 +2607,15 @@ def answer_one_question(d, player: AudioPlayer, counter, progress: dict) -> Opti
             player.init()
         except Exception as e:
             raise SpeakerOffline(f"播放器初始化失败：{e}") from e
+        if prepared is None:
+            prepared = _scoring_audio(audio_path)
+        source, tail_delay = prepared
         if not start_record(d, expected, feedback):
             raise RecordingFailed("未确认录音开始，未播放也未评分", feedback)
         log(f"🔊 录音中播放: {q}" + (f"（重读 {retries}/{MAX_LOW_SCORE_RETRIES}）" if retries else ""))
         try:
-            player.play_blocking(audio_path)
-            time.sleep(AFTER_PLAY_DELAY)
+            player.play_blocking(source)
+            time.sleep(tail_delay)
         except Exception as e:
             raise RecordingFailed(f"播放失败，不提交这段录音：{e}", feedback) from e
         finally:

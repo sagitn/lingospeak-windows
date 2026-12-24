@@ -15,6 +15,7 @@
 !/app/gpu_probe.py
 !/app/run_ledger.py
 !/app/scrcpy_windows.py
+!/app/speech_tempo.py
 !/app/test.py
 !/app/web_admin.py
 !/app/playback/
