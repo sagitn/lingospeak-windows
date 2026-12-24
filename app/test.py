@@ -784,7 +784,7 @@ def restart_mini_program(d, wait=MINI_PROGRAM_LAUNCH_WAIT):
     return current_page_type(d) in ("MINI_HOME", "COURSELIST", "SESSION")
 
 
-def reopen_scoring_session(d):
+def reopen_scoring_session(d, previous=None):
     """评分服务反复报错时只退出小程序。确认已回到企微工作台后再进。"""
     ensure_unlocked(d)
     deadline = time.monotonic() + 38.5
@@ -813,7 +813,10 @@ def reopen_scoring_session(d):
             if any('上限' in text and any(re.search(p, text) for p in AI_SCORE_CAP_PATTERNS)
                    for text in _score_messages(root)):
                 raise ScoreCapReached("小程序提示今日评分次数已达上限")
-            if "评分中" in xml or _parse_score_dump(xml) is not None:
+            score = _parse_score_dump(xml)
+            # 仅在尚未提交录音或明确失败后，允许同账号、同一句保留上次已结算的反馈。
+            if "评分中" in xml or (score is not None and (
+                    previous is None or not previous.can_leave(root, xml, score))):
                 raise ScorePending("重开前评分状态已变化，保留现场，不重复提交")
             if now >= retry_at and course_ui.field(root, "appRoot") is not None:
                 if course_popup_snapshot(xml)[0] != 'clear':
@@ -2077,12 +2080,36 @@ def _same_card(root, expected):
             and course_ui.label(course_ui.field(root, RID_COUNTER)).replace(' ', '') == f'{counter[0]}/{counter[1]}')
 
 
-def _record_controls(xml, expected):
+class CardFeedback:
+    """只在本次答题中保留原题的旧分，不从跨题的 LAST_SCORE_VALUE 推断。"""
+    def __init__(self, expected):
+        self.expected = expected
+        self.score = None
+        self.submitted = False
+
+    def before_record(self, xml):
+        # 续读时也可能直接停在有反馈的题目。只取按录音键之前核对过的同一帧。
+        shown = _parse_score_dump(xml)
+        if shown is not None:
+            if self.score is not None and self.score != shown:
+                raise ScorePending("重录前本题分数已变化，保留现场")
+            self.score = shown
+
+    def can_leave(self, root, xml, score):
+        if not RUN_USER or course_ui.user_id(root) != RUN_USER or not _same_card(root, self.expected):
+            return False
+        # 已经提交过的重录，明确报错后还要复核按钮，防止错过迟到的同分结果。
+        return score == self.score and (
+            not self.submitted or _score_retry_point(xml, self.expected, self.score) is not None)
+
+
+def _record_controls(xml, expected, previous_score=None):
     """一份页面快照返回本题的录音状态、录音键中心、可用的评分键中心。"""
     root = ET.fromstring(xml)
     verify_header(root)
     unknown = ('unknown', None, None)
-    if not _same_card(root, expected) or course_popup_snapshot(xml)[0] != 'clear':
+    if ((RUN_USER and course_ui.user_id(root) != RUN_USER)
+            or not _same_card(root, expected) or course_popup_snapshot(xml)[0] != 'clear'):
         return unknown
     if '评分中' in xml:
         raise ScorePending("当前题仍在评分，不能开始新录音")
@@ -2108,13 +2135,18 @@ def _record_controls(xml, expected):
         return 'recording', _node_center(record), None
     if not re.fullmatch(r'[●⏺🔴]?\ufe0f?(?:开始|重新)?录音', label):
         return unknown
+    shown = _parse_score_dump(xml)
+    if previous_score is not None and shown is not None and shown != previous_score:
+        raise ScorePending("提交前本题分数已变化，保留现场，不重复提交")
     score = button(RID_SCORE)
-    if score is not None and button('btnPlayback') is not None and _parse_score_dump(xml) is None:
+    # 重录不会清除上轮的反馈。只有确认过本轮录音开始的调用方才传入旧分。
+    if (score is not None and button('btnPlayback') is not None
+            and (shown is None or shown == previous_score)):
         return 'ready', _node_center(record), _node_center(score)
     return 'idle', _node_center(record), None
 
 
-def _wait_record(d, expected, wanted, timeout):
+def _wait_record(d, expected, wanted, timeout, previous_score=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         before = time.monotonic()
@@ -2126,34 +2158,36 @@ def _wait_record(d, expected, wanted, timeout):
         # 无线 ADB 有时会卡十几秒，此时录音可能已自动结束，丢弃旧画面。
         if time.monotonic() - before <= 2:
             try:
-                state, point, _ = _record_controls(xml, expected)
+                state, point, _ = _record_controls(xml, expected, previous_score)
             except ET.ParseError:
                 state, point = 'unknown', None
             if state in wanted:
-                return state, point
+                return state, point, xml
         time.sleep(RECORD_CHECK_INTERVAL)
-    return 'unknown', None
+    return 'unknown', None, None
 
 
-def start_record(d, expected) -> bool:
+def start_record(d, expected, feedback=None) -> bool:
     """每次只从确定的空闲态点录音，准备中不补点。"""
     requested = False
     for attempt in range(3):
-        state, point = _wait_record(d, expected, ('idle', 'ready', 'recording'), RECORD_START_TIMEOUT)
+        state, point, xml = _wait_record(d, expected, ('idle', 'ready', 'recording'), RECORD_START_TIMEOUT)
         if state == 'recording' and not requested:
             # 进题时已有一段意外开始的录音，不能拿来播放或交分。
             log("⚠️ 进题时已有录音，等待它自动结束")
-            state, point = _wait_record(d, expected, ('idle', 'ready'), 18)
+            state, point, xml = _wait_record(d, expected, ('idle', 'ready'), 18)
         if state in ('idle', 'ready'):
+            if feedback is not None:
+                feedback.before_record(xml)
             tap(d, *point)
             requested = True
             log(f"🎙️ 已请求录音（{attempt+1}/3），等待确认")
             time.sleep(.4)
-            state, _ = _wait_record(d, expected, ('recording',), RECORD_START_TIMEOUT)
+            state, _, _ = _wait_record(d, expected, ('recording',), RECORD_START_TIMEOUT)
             if state != 'recording' and not MIC_PERMISSION_OK['confirmed']:
                 # 允许麦克风后小程序可能已经开始录音，先复查再决定是否需要重按。
                 if _dismiss_mic_permission(d):
-                    state, _ = _wait_record(d, expected, ('recording',), RECORD_START_TIMEOUT)
+                    state, _, _ = _wait_record(d, expected, ('recording',), RECORD_START_TIMEOUT)
         if state == 'recording':
             MIC_PERMISSION_OK['confirmed'] = True
             log("⏺️ 已确认本题录音中")
@@ -2161,13 +2195,14 @@ def start_record(d, expected) -> bool:
     return False
 
 
-def stop_record(d, expected) -> bool:
+def stop_record(d, expected, previous_score=None) -> bool:
     """只有当前仍显示录音中才点停止。已自动停止时只检查回放和评分。"""
-    state, point = _wait_record(d, expected, ('recording', 'idle', 'ready'), RECORD_FINISH_TIMEOUT)
+    state, point, _ = _wait_record(d, expected, ('recording', 'idle', 'ready'),
+                                   RECORD_FINISH_TIMEOUT, previous_score)
     if state == 'recording':
         tap(d, *point)
     if state != 'ready':
-        state, _ = _wait_record(d, expected, ('ready',), RECORD_FINISH_TIMEOUT)
+        state, _, _ = _wait_record(d, expected, ('ready',), RECORD_FINISH_TIMEOUT, previous_score)
     if state == 'ready':
         log("⏹️ 已确认录音结束，回放和评分可用")
         return True
@@ -2184,13 +2219,17 @@ class ChapterDeferred(Exception):
 
 class ScoreRecoveryNeeded(Exception):
     """已确认连续评分失败，先重开小程序再继续本章。"""
-    def __init__(self, last_card=False):
+    def __init__(self, last_card=False, previous=None):
         super().__init__("连续三次评分失败")
         self.last_card = last_card
+        self.previous = previous
 
 
 class RecordingFailed(Exception):
     """没有可确认的完整录音，不能播放下一句或提交现有录音。"""
+    def __init__(self, message, previous=None):
+        super().__init__(message)
+        self.previous = previous
 
 
 class ScoreFailureStreak:
@@ -2202,7 +2241,7 @@ class ScoreFailureStreak:
         self.count = 0
         self.reopened = None
 
-    def failed(self, title, counter):
+    def failed(self, title, counter, previous=None):
         if self.reopened == title:
             return
         self.reopened = None
@@ -2211,7 +2250,7 @@ class ScoreFailureStreak:
         if self.count >= 3:
             self.count = 0
             self.reopened = title
-            raise ScoreRecoveryNeeded(last_card=counter[0] == counter[1])
+            raise ScoreRecoveryNeeded(last_card=counter[0] == counter[1], previous=previous)
 
 
 SCORE_FAILURES = ScoreFailureStreak()
@@ -2230,9 +2269,9 @@ def _score_tap(d, point):
     return native
 
 
-def _score_retry_point(xml, expected):
+def _score_retry_point(xml, expected, previous_score=None):
     """只允许在原账号、原题、录音可回放且评分按钮已恢复的页面补点。"""
-    return _record_controls(xml, expected)[2]
+    return _record_controls(xml, expected, previous_score)[2]
 
 
 def _score_messages(root):
@@ -2245,11 +2284,20 @@ def _score_messages(root):
                 yield text
 
 
-def _wait_for_score(d, native):
+def _same_score_finished(root, xml, expected, button):
+    """同分时额外核实评分键已禁用、录音已停止、回放仍可用。"""
+    playback = course_ui.field(root, 'btnPlayback')
+    return (button is not None and button.get('enabled') == 'false'
+            and playback is not None and playback.get('enabled') == 'true'
+            and _record_controls(xml, expected)[0] == 'idle')
+
+
+def _wait_for_score(d, native, expected, previous_score):
     """一次提交只结算一次。先处理上限和分数，再等旧提示消失及按钮恢复。"""
     start = time.monotonic()
     next_probe = start + .5
     saw_analyzing = False
+    same_result_probes = 0
     no_signal = 0
     failure = None
     while time.monotonic() < start + SCORE_RESULT_WAIT:
@@ -2272,6 +2320,7 @@ def _wait_for_score(d, native):
             xml = d.dump_hierarchy()
             root = ET.fromstring(xml)
         except Exception:
+            same_result_probes = 0
             time.sleep(SCORE_TOAST_POLL_INTERVAL)
             continue
         verify_header(root)
@@ -2287,46 +2336,67 @@ def _wait_for_score(d, native):
             visible_failure = course_ui.score_failure(text) or visible_failure
         failure = visible_failure or failure
         if "评分中" in xml:
-            saw_analyzing = True
-            no_signal = 0
+            if (not RUN_USER or course_ui.user_id(root) == RUN_USER) and _same_card(root, expected):
+                saw_analyzing = True
+            no_signal = same_result_probes = 0
             continue
         score = _parse_score_dump(xml)
-        if score is not None:
-            return score, None, None, None
         button = course_ui.field(root, RID_SCORE)
+        if score is not None:
+            if (RUN_USER and course_ui.user_id(root) != RUN_USER) or not _same_card(root, expected):
+                no_signal = same_result_probes = 0
+                continue
+            if score != previous_score:
+                return score, None, None, None
+            # 提交前评分键可点，成功后禁用。旧分仍在且可点不能算成功，也
+            # 不能仅凭旧分补点。快速同分可能看不到「评分中」，等禁用态稳定。
+            if not failure:
+                no_signal = 0
+                if _same_score_finished(root, xml, expected, button):
+                    same_result_probes += 1
+                    if saw_analyzing or same_result_probes >= SCORE_SAME_RESULT_PROBES:
+                        log("📊 本次与上次同分，已确认评分结束")
+                        return score, None, None, None
+                else:
+                    same_result_probes = 0
+                continue
+        same_result_probes = 0
         if button is None or button.get('enabled') != 'true':
             no_signal = 0
             continue
         no_signal += 1
         if visible_failure or no_signal < SCORE_NO_SIGNAL_PROBES:
             continue
-        # 曾在评分、现已回到可再次提交的状态，且稳定无分数，按一次失败处理。
+        # 已回到可再次提交的状态，稳定无新分数，按本次提交的提示处理。
         return None, None, failure or ('failed' if saw_analyzing else None), xml
     raise ScorePending("等待评分超时，未确认提交结果，不重复录音或翻题")
 
 
-def click_score(d, expected) -> Tuple[bool, Optional[str]]:
+def click_score(d, expected, feedback=None) -> Tuple[bool, Optional[str]]:
     """同一录音最多点击三次。只有明确的 WebSocket 失败可以触发第二次补点。"""
     LAST_SCORE_VALUE["v"] = None
-    point = _score_retry_point(d.dump_hierarchy(), expected)
+    previous_score = feedback.score if feedback is not None else None
+    point = _score_retry_point(d.dump_hierarchy(), expected, previous_score)
     if point is None:
         return False, None
     native = _score_tap(d, point)
+    if feedback is not None:
+        feedback.submitted = True
     log("📊 已点击评分")
     for attempt in range(3):
-        score, cap, failure, xml = _wait_for_score(d, native)
+        score, cap, failure, xml = _wait_for_score(d, native, expected, previous_score)
         if cap:
             return True, cap
         if score is not None:
             LAST_SCORE_VALUE["v"] = score
             SCORE_FAILURES.reset()
             return True, None
-        point = _score_retry_point(xml, expected)
+        point = _score_retry_point(xml, expected, previous_score)
         if point is None:
             log("⚠️ 无法确认原题录音或可用的评分按钮，不补点")
             break
         if failure:
-            SCORE_FAILURES.failed(expected[0], expected[2])
+            SCORE_FAILURES.failed(expected[0], expected[2], feedback)
         if failure == 'websocket' and attempt < 2:
             log(f"🔁 腾讯 WebSocket 评分未返回结果，沿用录音补点评分（{attempt+1}/2）")
         elif not failure and attempt == 0:
@@ -2343,6 +2413,7 @@ LAST_SCORE_VALUE = {"v": None}
 SCORE_PROBE_DELAY = 1.0
 SCORE_RESULT_WAIT = 95.0
 SCORE_NO_SIGNAL_PROBES = 4
+SCORE_SAME_RESULT_PROBES = 3
 
 
 def _parse_score_dump(x: str) -> Optional[int]:
@@ -2494,28 +2565,29 @@ def answer_one_question(d, player: AudioPlayer, counter, progress: dict) -> Opti
     global DAILY_SCORE_COUNT
     retries = 0
     farm_low = 0
+    expected = (title, q, counter)
+    feedback = CardFeedback(expected)
     while True:
         if DAILY_SCORE_COUNT >= MAX_DAILY_AI_SCORES:
             raise ScoreCapReached(f"今日已达 {MAX_DAILY_AI_SCORES} 次上限")
-        expected = (title, q, counter)
         try:
             player.init()
         except Exception as e:
             raise SpeakerOffline(f"播放器初始化失败：{e}") from e
-        if not start_record(d, expected):
-            raise RecordingFailed("未确认录音开始，未播放也未评分")
+        if not start_record(d, expected, feedback):
+            raise RecordingFailed("未确认录音开始，未播放也未评分", feedback)
         log(f"🔊 录音中播放: {q}" + (f"（重读 {retries}/{MAX_LOW_SCORE_RETRIES}）" if retries else ""))
         try:
             player.play_blocking(audio_path)
             time.sleep(AFTER_PLAY_DELAY)
         except Exception as e:
-            raise RecordingFailed(f"播放失败，不提交这段录音：{e}") from e
+            raise RecordingFailed(f"播放失败，不提交这段录音：{e}", feedback) from e
         finally:
-            ready = stop_record(d, expected)
+            ready = stop_record(d, expected, feedback.score)
         if not ready:
-            raise RecordingFailed("录音结束或回放状态未确认，未提交评分")
+            raise RecordingFailed("录音结束或回放状态未确认，未提交评分", feedback)
 
-        clicked, cap = click_score(d, expected)
+        clicked, cap = click_score(d, expected, feedback)
         if cap:
             log(f"🛑 捕获到 AI 评分上限提示: {cap}")
             raise ScoreCapReached(cap)
@@ -2529,6 +2601,8 @@ def answer_one_question(d, player: AudioPlayer, counter, progress: dict) -> Opti
             log(f"⚠️ 评分未成功（无分数），本题不计额度，待下次重做："
                 f"（{progress['_title']} 第 {counter[0]} 题）")
             return q
+        feedback.score = q_score
+        feedback.submitted = False
         read_experience(d)
         DAILY_SCORE_COUNT += 1
         save_daily_score_count(DAILY_SCORE_COUNT)
@@ -2705,7 +2779,7 @@ def practice_one_chapter(d, player: AudioPlayer, title: str, progress: dict) -> 
                     raise ScorePending("两次重开后仍无法确认录音，已保留本章进度")
                 recording_reopens += 1
             log(f"♻️ {e}，重新进入小程序，保留本章进度：{title}")
-            if not reopen_scoring_session(d):
+            if not reopen_scoring_session(d, e.previous):
                 raise AccountUnconfirmed("未确认小程序重新打开，已保留本章进度")
             score_restart = True
             at_end = isinstance(e, ScoreRecoveryNeeded) and e.last_card
