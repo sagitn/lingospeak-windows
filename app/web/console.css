@@ -80,7 +80,9 @@ nav a[aria-current]::after { content:""; position:absolute; bottom:0; inset-inli
 .schedule-grid { grid-template-columns:minmax(310px,1fr) minmax(0,1.55fr); align-items:start }
 .pair-grid { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start }
 footer { color:var(--sub); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px 12px; font-size:12px; padding:22px 3px 32px }
-#version { min-height:36px; font-size:13px }
+.footer-tools { display:flex; flex-wrap:wrap; align-items:center; gap:0 20px }
+.footer-tools:not(:has(button:not([hidden]))) { display:none }
+.footer-tools button { min-height:40px; font-size:13px }
 #updateMessage { margin:0 0 20px; padding:14px 16px; border-radius:12px; background:var(--soft); color:var(--ink); font-weight:550 }
 #updates dl { margin-bottom:18px; gap:12px }
 #updates small { line-height:1.7 }
@@ -176,11 +178,23 @@ input[switch]:checked:before { transform:translateX(17px) }
 input:disabled { opacity:.55; cursor:default }
 dialog { border:1px solid var(--line); border-radius:20px; color:var(--body); background:var(--paper); padding:24px; width:min(460px,calc(100% - 30px)); box-shadow:0 22px 80px #09234238; max-height:90dvh }
 dialog::backdrop { background:#081c3970; backdrop-filter:blur(3px) }
+dialog:modal,dialog::backdrop { overscroll-behavior:contain }
+dialog::backdrop { overflow:hidden }
 dialog .row:first-child { margin-bottom:16px }
 .option { display:flex; align-items:center; justify-content:space-between; gap:20px; padding:18px 0; border-top:1px solid var(--rule); font-weight:550 }
 .option small { margin-top:5px; font-weight:400 }
 .stack { display:grid; gap:18px }
 .stack input,.timing-fields input { margin-top:6px }
+#proxyList { list-style:none; padding:4px 14px; margin:16px 0; border-radius:12px; background:var(--soft); font-size:14px }
+#proxyList li { display:flex; align-items:center; gap:8px; min-height:48px }
+#proxyList li+li { border-top:1px solid var(--line) }
+#proxyList li span { flex:1; min-width:0; color:var(--ink) }
+#proxyList button { min-width:38px; min-height:40px }
+#proxyList .empty { padding:0; justify-content:center }
+#proxyHint { display:block; color:var(--sub); margin-bottom:16px }
+#proxyForm { gap:12px; padding-top:16px; border-top:1px solid var(--rule) }
+#proxyForm input[aria-invalid=true] { border-color:var(--red) }
+#cancelProxy { min-height:41px; padding-inline:6px }
 #presets,.timing-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin:12px 0 20px }
 #presets button { border:1px solid var(--line); min-height:42px }
 .timing-fields { grid-template-columns:repeat(3,minmax(0,1fr)); margin-bottom:10px; font-size:14px }
@@ -298,7 +312,7 @@ pre { white-space:pre-wrap; word-break:break-word; font:13px/1.9 "SFMono-Regular
   .pick .ico { width:24px }
 }
 @media (max-width:680px) {
-  #version { order:-1; flex-basis:100%; justify-content:flex-start }
+  .footer-tools { order:-1; flex-basis:100%; justify-content:space-between }
   :root { --gap:14px; --round:16px; --pad:17px }
   .wrap { width:calc(100% - 28px) }
   .bar { gap:6px }

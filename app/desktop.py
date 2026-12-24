@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 import subprocess
 import sys
@@ -15,6 +16,69 @@ import webbrowser
 APP = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP))
 HOST = {}
+HOST_FILE = APP.parent.parent / "host.json"
+
+
+def proxy_origin(value):
+    """Accept a DNS name with optional HTTPS scheme, external port and root slash."""
+    text = value.strip() if isinstance(value, str) else ""
+    match = re.fullmatch(r"(?:https://)?([a-z0-9.-]+)(?::([0-9]{1,5}))?/?", text, re.I | re.ASCII)
+    if not match:
+        raise ValueError("请填写域名或 HTTPS 地址，不含路径、账号或参数")
+    name = match[1].lower()
+    labels = name.split(".")
+    if (len(name) > 253 or len(labels) < 2 or labels[-1] == "localhost"
+            or not re.match("[a-z]", labels[-1])
+            or not all(re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s) for s in labels)):
+        raise ValueError("请输入完整域名，例如 reader.example.com")
+    port = int(match[2] or 443)
+    if not 1 <= port <= 65535:
+        raise ValueError("端口范围为 1–65535")
+    return "https://" + name + (f":{port}" if port != 443 else "")
+
+
+def change_proxy(body, caller):
+    """Called under CONF_LOCK. Publish a new list only after durable replacement."""
+    if not isinstance(body, dict) or body.get("action") not in ("add", "edit", "remove"):
+        raise ValueError("请选择添加、修改或移除")
+    action, old = body["action"], body.get("old")
+    origins = list(HOST.get("origins", []))
+    if caller.startswith("https://") and caller not in origins:
+        raise ValueError("当前域名已移除，请从本机打开工作台")
+    if action != "add":
+        if old not in origins:
+            raise ValueError("域名列表已变化，请刷新后重试")
+        if old == caller:
+            raise ValueError("请先从新域名或内网打开工作台，再修改当前域名")
+    if action == "remove":
+        origins.remove(old)
+    else:
+        new = proxy_origin(body.get("domain"))
+        if action == "edit" and new == old:
+            return
+        if new in origins:
+            raise ValueError("该域名和端口已添加")
+        if action == "add":
+            origins.append(new)
+        else:
+            origins[origins.index(old)] = new
+
+    # Never overwrite a profile edited outside this process, or accept other
+    # host settings (e.g. executable paths) from a browser.
+    saved = json.loads(HOST_FILE.read_bytes()) if HOST_FILE.exists() else {}
+    if saved != HOST:
+        raise ValueError("本机配置文件已变化，请重启工作台再修改")
+    saved["origins"] = origins
+    tmp = tempfile.NamedTemporaryFile(dir=HOST_FILE.parent, delete=False, suffix=".tmp")
+    try:
+        with tmp:
+            tmp.write(json.dumps(saved, ensure_ascii=True, indent=2).encode("utf-8"))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, HOST_FILE)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    HOST["origins"] = origins
 
 
 def workers():
@@ -174,23 +238,31 @@ def control(web, server):
 
 def protected_handler(web, lan):
     class Handler(web.Handler):
+        @property
+        def proxy_settings(self):
+            return {"lan": lan, "origins": HOST.get("origins", [])}
+
         def end_headers(self):
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             super().end_headers()
 
-        def origin(self):
-            host = self.headers.get("Host", "")
+        def origin(self, requested=None):
+            host = self.headers.get("Host", "").lower()
             port = self.server.server_port
             peer = ipaddress.ip_address(self.client_address[0])
             if peer.is_loopback and host in (f"localhost:{port}", f"127.0.0.1:{port}"):
                 return "http://" + host
             if lan and peer.is_private:
                 # Some HTTPS proxies forward $host (without the external port).
+                # When ports share a name, match writes to the exact browser origin.
                 for origin in HOST.get("origins", []):
                     parts = urlsplit(origin)
-                    if parts.scheme == "https" and host in (parts.netloc, parts.hostname):
+                    if parts.scheme != "https" or not parts.hostname or (requested and origin != requested):
+                        continue
+                    if host in (parts.hostname, parts.netloc.lower()) or (
+                            ":" not in parts.netloc and host == parts.hostname + ":443"):
                         return origin
                 try:
                     addr, _, value = host.partition(":")
@@ -206,7 +278,7 @@ def protected_handler(web, lan):
             super().do_GET()
 
         def do_POST(self):
-            origin = self.origin()
+            origin = self.origin(self.headers.get("Origin"))
             if (not origin or self.headers.get("Origin") != origin
                     or self.headers.get_content_type() != "application/json"):
                 return self.send_error(403)
@@ -215,6 +287,19 @@ def protected_handler(web, lan):
                 return self.send_error(413)
             if web.DRAINING.is_set():
                 return self._json({"ok": False, "error": "正在切换版本"})
+            if self.path == "/api/proxy":
+                body = self._read_body()
+                try:
+                    with web.CONF_LOCK:
+                        if web.DRAINING.is_set():
+                            raise ValueError("正在切换版本，请稍后重试")
+                        change_proxy(body, origin)
+                        result = {"ok": True, "proxy": self.proxy_settings}
+                except (OSError, json.JSONDecodeError, UnicodeError):
+                    result = {"ok": False, "error": "保存失败，请检查本机 host.json 格式和写入权限"}
+                except ValueError as exc:
+                    result = {"ok": False, "error": str(exc)}
+                return self._json(result)
             if self.path == "/api/updates":
                 body = self._read_body()
                 action = body.get("action") if isinstance(body, dict) else None
@@ -234,9 +319,8 @@ def main():
     if "--self-test" in sys.argv:
         self_test()
         return
-    settings = APP.parent.parent / "host.json"
-    if settings.is_file():
-        HOST.update(json.loads(settings.read_bytes()))
+    if HOST_FILE.is_file():
+        HOST.update(json.loads(HOST_FILE.read_bytes()))
     configure(Path.cwd(), HOST)
     import web_admin as web
     lan = "--lan" in sys.argv or HOST.get("lan") is True

@@ -191,9 +191,34 @@
         <details><summary>技术详情 · 堆栈与警告</summary><pre id="logdetails"></pre></details>
       </article>
     </section>
-    <footer><span id="host"></span><button id="version" class="link" data-open="updates" hidden></button><span id="synced"></span></footer>
+    <footer>
+      <span id="host"></span>
+      <span class="footer-tools">
+        <button id="proxyButton" class="link" data-i="globe" aria-haspopup="dialog" hidden>代理域名</button>
+        <button id="version" class="link" data-open="updates" hidden></button>
+      </span>
+      <span id="synced"></span>
+    </footer>
   </main>
 
+  <dialog id="proxy" aria-labelledby="proxyTitle">
+    <div class="row"><h2 id="proxyTitle" data-i="globe">代理域名</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
+    <p>只添加自己管理的 HTTPS 域名。请在反向代理上配置转发和登录验证。</p>
+    <ul id="proxyList" aria-label="已允许的域名"></ul>
+    <small id="proxyHint" hidden></small>
+    <form id="proxyForm" class="stack">
+      <label><span id="proxyLabel">添加域名</span>
+        <input id="proxyDomain" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false"
+               maxlength="280" placeholder="reader.example.com:8443" aria-describedby="proxyHelp proxyResult" required>
+      </label>
+      <small id="proxyHelp">也可粘贴完整 HTTPS 地址，省略端口时使用 443。</small>
+      <div class="row">
+        <button class="text" id="cancelProxy" type="button">取消</button>
+        <button class="primary" id="saveProxy">添加域名</button>
+      </div>
+      <small id="proxyResult" role="status" hidden></small>
+    </form>
+  </dialog>
   <dialog id="updates" aria-labelledby="updatesTitle">
     <div class="row"><h2 id="updatesTitle" data-i="refresh">版本与更新</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
     <p id="updateMessage" role="status"></p>

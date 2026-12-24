@@ -961,6 +961,8 @@ PAGE = build_page()
 
 
 class Handler(BaseHTTPRequestHandler):
+    proxy_settings = None  # Only the desktop server manages HTTPS origins.
+
     def log_message(self, fmt, *args):
         pass
 
@@ -1014,6 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
                 mode = tasks[0]["mode"]
             self._json({"running": bool(pids), "pids": pids, "tasks": tasks,
                         "updates": UPDATE_STATE,
+                        "proxy": self.proxy_settings,
                         "preferences": console_preferences(conf),
                         "devices": online, "remarks": adb.get("remarks", {}), "adb_error": adb.get("error"),
                         "device": device, "log": conf.get("log"),

@@ -10,6 +10,7 @@ const paths = {
   chart:'M3 3v18h18M8 16v-5m5 5V5m5 11V8',
   log:'M6 2h8l5 5v13q0 2-2 2H6q-2 0-2-2V4q0-2 2-2Zm8 0v6h5M8 12h7m-7 4h6',
   refresh:'M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5',
+  globe:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM2 12h20M12 2C6 7 6 17 12 22 18 17 18 7 12 2Z',
   moon:'M21 14.5A9.5 9.5 0 0 1 9.5 3 9.5 9.5 0 1 0 21 14.5Z',
   sun:'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',
   bolt:'M14 2 4 14h7l-1 8 10-12h-7z',
@@ -837,6 +838,69 @@ function restoreControls(s,previous) {
   }
   if (typeof prefs.log_auto==='boolean' && prefs.log_auto!==logAuto) setLogAuto(prefs.log_auto);
 }
+let editingProxy='', proxySnapshot='';
+const proxyInput=$('proxyDomain');
+function proxyResult(message='',error=false) {
+  $('proxyResult').hidden=!message;
+  $('proxyResult').textContent=message;
+  $('proxyResult').className=error?'bad':'good';
+  proxyInput.setAttribute('aria-invalid',String(error));
+}
+function editProxy(origin='') {
+  editingProxy=origin;
+  proxyResult();
+  $('proxyLabel').textContent=origin?'修改 '+origin.slice(8):'添加域名';
+  $('saveProxy').textContent=origin?'保存修改':'添加域名';
+  $('cancelProxy').textContent=origin?'取消修改':'取消';
+  proxyInput.dataset.old=proxyInput.value=origin.slice(8);
+  if (origin) proxyInput.focus();
+}
+function renderProxy(config) {
+  $('proxyButton').hidden=!config;
+  if (!config || proxySnapshot===JSON.stringify(config)) return;
+  proxySnapshot=JSON.stringify(config);
+  const list=$('proxyList'), hint=$('proxyHint');
+  list.replaceChildren();
+  if (!config.origins.length) list.append(node('li','empty','尚未添加代理域名'));
+  for (const origin of config.origins) {
+    const name=origin.slice(8), row=node('li','',node('span','',name));
+    if (origin===location.origin) {
+      row.append(node('small','good','当前访问'));
+    } else {
+      const edit=action('修改',()=>editProxy(origin),'link');
+      const remove=action('移除',()=>{
+        if (confirm(`移除 ${name}？此地址将立即停止访问工作台。`)) saveProxy('remove',origin);
+      },'text bad');
+      edit.setAttribute('aria-label','修改 '+name);
+      remove.setAttribute('aria-label','移除 '+name);
+      row.append(edit,remove);
+    }
+    list.append(row);
+  }
+  hint.hidden=false;
+  if (!config.lan) hint.textContent='当前仅限本机访问。保存后，请在可信网络中带 --lan 参数重新启动。';
+  else if (config.origins.includes(location.origin)) hint.textContent='更换当前域名时，先添加新地址。用新地址打开工作台后，即可移除旧地址。';
+  else hint.hidden=true;
+}
+function saveProxy(action,old) {
+  const domain=proxyInput.value;
+  change(async()=>{
+    proxyResult();
+    try {
+      const result=await api('proxy',{action,old,domain});
+      renderProxy(result.proxy);
+      editProxy();
+      proxyResult(result.proxy.lan?'已保存，立即生效。':'已保存，启用局域网访问后生效。');
+    } catch(err) { proxyResult(err.message,true) }
+  });
+}
+$('proxyButton').onclick=()=>{ editProxy(); openDialog('proxy') };
+$('cancelProxy').onclick=()=>editingProxy?editProxy():$('proxy').close();
+proxyInput.oninput=()=>proxyResult();
+$('proxyForm').onsubmit=e=>{
+  e.preventDefault();
+  saveProxy(editingProxy?'edit':'add',editingProxy);
+};
 function renderUpdates(u) {
   $('version').hidden=!u;
   if (!u) return;
@@ -872,6 +936,7 @@ function render(s) {
   $('server').className='status good';
   $('synced').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
   renderUpdates(s.updates);
+  renderProxy(s.proxy);
   showTiming(s.playback_ms);
   renderPicks();
   renderLive(s);
