@@ -3,6 +3,7 @@
 
 MIN_SECONDS = 3.0
 SPEED = 1.18
+RETAKE_SPEED = 1.65
 
 
 def speed_up(samples, sample_rate, speed=SPEED):
@@ -11,7 +12,7 @@ def speed_up(samples, sample_rate, speed=SPEED):
 
     if (samples.dtype != np.int16 or samples.ndim not in (1, 2)
             or sample_rate < 8000 or len(samples) < MIN_SECONDS * sample_rate
-            or not 1.0 <= speed <= 1.65):
+            or not 1.0 <= speed <= RETAKE_SPEED):
         raise ValueError("Unsupported speech buffer")
     # At each join, find a similar waveform within 8 ms of the desired position.
     # Sliding the splice instead of changing the sample rate preserves voice pitch.
@@ -62,18 +63,15 @@ def scoring_clip(samples, sample_rate, failed_recordings=0):
     if not failed_recordings:
         return standard()
 
-    seconds = len(samples) / sample_rate
-    if seconds >= 4:
-        speed = 1.43 if failed_recordings == 1 else 1.65
-    else:
-        speed = 1.32 if seconds >= 3.5 else SPEED
-    clip = speed_up(samples, sample_rate, speed)
+    clip = speed_up(samples, sample_rate, RETAKE_SPEED)
     # Keep every nonzero sample in either channel, including quiet consonants.
     active = np.flatnonzero(clip.reshape(len(clip), -1).any(axis=1))
     if active.size <= .4 * sample_rate or len(clip) - 1 - active[-1] < .34 * sample_rate:
         return standard()
-    left = max(0, int(active[0]) - round(.03 * sample_rate))
-    right = int(active[-1]) + 1 + round(.06 * sample_rate)
-    if right - left < 1.8 * sample_rate:
+    # On shorter retakes keep enough of the original silence to reach 1.8 s.
+    minimum = int(np.ceil(1.8 * sample_rate))
+    if len(clip) < minimum:
         return standard()
-    return clip[left:right], speed, len(clip) - (right - left)
+    left = min(len(clip) - minimum, max(0, int(active[0]) - round(.03 * sample_rate)))
+    right = max(left + minimum, int(active[-1]) + 1 + round(.06 * sample_rate))
+    return clip[left:right], RETAKE_SPEED, len(clip) - (right - left)
