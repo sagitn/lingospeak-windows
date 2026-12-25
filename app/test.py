@@ -298,7 +298,7 @@ def get_or_create_tts(text: str) -> Path:
 # ==============================
 # 播放器
 # ==============================
-def _scoring_audio(path):
+def _scoring_audio(path, failed_recordings=0):
     """在按录音前处理本句。新生成与命中缓存的音频均按解码时长判断。"""
     try:
         original = pygame.mixer.Sound(str(path))
@@ -310,12 +310,15 @@ def _scoring_audio(path):
             raise RuntimeError("没有可用的变速播放声道")
         hz, _, _ = pygame.mixer.get_init()
         pcm = pygame.sndarray.array(original)
-        faster = pygame.sndarray.make_sound(speech_tempo.speed_up(pcm, hz))
-        if abs(faster.get_length() - duration / speech_tempo.SPEED) > .01:
+        clip, speed, removed = speech_tempo.scoring_clip(pcm, hz, failed_recordings)
+        faster = pygame.sndarray.make_sound(clip)
+        if abs(faster.get_length() + removed / hz - duration / speed) > .01:
             raise ValueError("变速后的音频时长异常")
+        delay = .08 if removed else FAST_AFTER_PLAY_DELAY
+        note = f"重录，缩短首尾静音 {removed / hz:.3f} 秒，" if removed else ""
         log(f"🔊 评分音频 {duration:.3f} → {faster.get_length():.3f} 秒，"
-            f"{speech_tempo.SPEED:.2f} 倍速，播完等待 {FAST_AFTER_PLAY_DELAY:.2f} 秒")
-        return faster, FAST_AFTER_PLAY_DELAY
+            f"{speed:.2f} 倍速，{note}播完等待 {delay:.2f} 秒")
+        return faster, delay
     except Exception as exc:
         log(f"⚠️ 无法准备变速音频，本句原速播放：{exc}")
         return path, AFTER_PLAY_DELAY
@@ -2093,6 +2096,8 @@ class CardFeedback:
     """只在本次答题中保留原题的旧分，不从跨题的 LAST_SCORE_VALUE 推断。"""
     def __init__(self, expected):
         self.expected = expected
+        # 重进章节会打乱题号。仅同一账号、同章、同句可沿用重录档位。
+        self.audio_key = (RUN_USER, expected[0], sanitize_text(expected[1]))
         self.score = None
         self.submitted = False
 
@@ -2244,11 +2249,16 @@ class RecordingFailed(Exception):
 class ScoreFailureStreak:
     """进程内按提交计数。同章重开后仍没出分，就让原有的换题、暂缓逻辑接手。"""
     def __init__(self):
+        self.failed_recordings = {}
         self.reset()
 
     def reset(self):
         self.count = 0
         self.reopened = None
+
+    def note_failed_recording(self, key):
+        # 原录音的三次提交都明确报错才算一段；其他题出分不影响这句的重录档位。
+        self.failed_recordings[key] = min(2, self.failed_recordings.get(key, 0) + 1)
 
     def failed(self, title, counter, previous=None):
         if self.reopened == title:
@@ -2392,18 +2402,25 @@ def click_score(d, expected, feedback=None) -> Tuple[bool, Optional[str]]:
     if feedback is not None:
         feedback.submitted = True
     log("📊 已点击评分")
+    websocket_errors = 0
     for attempt in range(3):
         score, cap, failure, xml = _wait_for_score(d, native, expected, previous_score)
         if cap:
             return True, cap
         if score is not None:
             LAST_SCORE_VALUE["v"] = score
+            if feedback is not None:
+                SCORE_FAILURES.failed_recordings.pop(feedback.audio_key, None)
             SCORE_FAILURES.reset()
             return True, None
         point = _score_retry_point(xml, expected, previous_score)
         if point is None:
             log("⚠️ 无法确认原题录音或可用的评分按钮，不补点")
             break
+        if failure == 'websocket':
+            websocket_errors += 1
+            if websocket_errors == 3 and feedback is not None:
+                SCORE_FAILURES.note_failed_recording(feedback.audio_key)
         if failure:
             SCORE_FAILURES.failed(expected[0], expected[2], feedback)
         if failure == 'websocket' and attempt < 2:
@@ -2585,7 +2602,8 @@ def answer_one_question(d, player: AudioPlayer, counter, progress: dict) -> Opti
         except Exception as e:
             raise SpeakerOffline(f"播放器初始化失败：{e}") from e
         if prepared is None:
-            prepared = _scoring_audio(audio_path)
+            failed_recordings = SCORE_FAILURES.failed_recordings.get(feedback.audio_key, 0)
+            prepared = _scoring_audio(audio_path, failed_recordings)
         source, tail_delay = prepared
         if not start_record(d, expected, feedback):
             raise RecordingFailed("未确认录音开始，未播放也未评分", feedback)
@@ -2616,6 +2634,9 @@ def answer_one_question(d, player: AudioPlayer, counter, progress: dict) -> Opti
             return q
         feedback.score = q_score
         feedback.submitted = False
+        if failed_recordings:
+            # 本次已出分，低分重录或高分模式继续读时都从原文件恢复首次语速。
+            prepared = None
         read_experience(d)
         DAILY_SCORE_COUNT += 1
         save_daily_score_count(DAILY_SCORE_COUNT)
@@ -2951,6 +2972,7 @@ DAILY_SCORE_COUNT = 0
 def main_loop(d):
     global DAILY_SCORE_COUNT
     SCORE_FAILURES.reset()
+    SCORE_FAILURES.failed_recordings.clear()
     player = AudioPlayer()
     # 换账号继续刷：重置今日评分计数与今日章节进度（LINGO_RESET_DAILY=1）
     if os.environ.get("LINGO_RESET_DAILY") == "1" and not FARM_MODE:
