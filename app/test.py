@@ -312,12 +312,16 @@ def _scoring_audio(path, failed_recordings=0):
         pcm = pygame.sndarray.array(original)
         clip, speed, removed = speech_tempo.scoring_clip(pcm, hz, failed_recordings)
         faster = pygame.sndarray.make_sound(clip)
-        if abs(faster.get_length() + removed / hz - duration / speed) > .01:
+        intro = speech_tempo.RETAKE_INTRO_SECONDS
+        split = speech_tempo.retake_bounds(pcm, hz)[1] if speed == speech_tempo.RETAKE_SPEED else 0
+        expected = (split + round((len(pcm) - split) / speed) - removed) / hz
+        if abs(len(pcm) / hz - duration) > .01 or abs(faster.get_length() - expected) > .01:
             raise ValueError("变速后的音频时长异常")
         delay = .08 if removed else FAST_AFTER_PLAY_DELAY
-        note = f"重录，缩短首尾静音 {removed / hz:.3f} 秒，" if removed else ""
+        note = (f"重录，前 {intro:g} 秒原速，后段 {speed:.2f} 倍速，缩短首尾静音 {removed / hz:.3f} 秒"
+                if split else f"{speed:.2f} 倍速")
         log(f"🔊 评分音频 {duration:.3f} → {faster.get_length():.3f} 秒，"
-            f"{speed:.2f} 倍速，{note}播完等待 {delay:.2f} 秒")
+            f"{note}，播完等待 {delay:.2f} 秒")
         return faster, delay
     except Exception as exc:
         log(f"⚠️ 无法准备变速音频，本句原速播放：{exc}")

@@ -4,14 +4,22 @@
 MIN_SECONDS = 3.0
 SPEED = 1.18
 RETAKE_SPEED = 1.65
+RETAKE_INTRO_SECONDS = 1.2
 
 
 def speed_up(samples, sample_rate, speed=SPEED):
-    """WSOLA for signed 16-bit mono or stereo speech. Align both channels together."""
+    """Change the tempo of a full-length reading."""
+    if len(samples) < MIN_SECONDS * sample_rate:
+        raise ValueError("Unsupported speech buffer")
+    return _wsola(samples, sample_rate, speed)
+
+
+def _wsola(samples, sample_rate, speed):
+    """Pitch-preserving stretch of a whole reading or its tail, with aligned channels."""
     import numpy as np
 
     if (samples.dtype != np.int16 or samples.ndim not in (1, 2)
-            or sample_rate < 8000 or len(samples) < MIN_SECONDS * sample_rate
+            or sample_rate < 8000 or len(samples) < .1 * sample_rate
             or not 1.0 <= speed <= RETAKE_SPEED):
         raise ValueError("Unsupported speech buffer")
     # At each join, find a similar waveform within 8 ms of the desired position.
@@ -24,6 +32,12 @@ def speed_up(samples, sample_rate, speed=SPEED):
     out = np.empty((target, frames.shape[1]), dtype=np.float32)
     out[:window] = frames[:window]
     guide = frames.mean(axis=1)
+    # A stereo downmix can cancel opposite-polarity channels. Align both
+    # channels to the stronger one when the average loses the waveform.
+    if frames.shape[1] > 1:
+        power = (frames * frames).mean(axis=0)
+        if (guide * guide).mean() < .01 * power.max():
+            guide = frames[:, power.argmax()]
     energy = np.empty(len(guide) + 1)
     energy[0] = 0
     np.cumsum(guide * guide, dtype=np.float64, out=energy[1:])
@@ -53,25 +67,35 @@ def speed_up(samples, sample_rate, speed=SPEED):
     return np.rint(out).clip(-32768, 32767).astype(np.int16).reshape((target,) + samples.shape[1:])
 
 
+def retake_bounds(samples, sample_rate):
+    """Trim leading zeros before counting the 1.2 seconds the listener hears."""
+    audible = samples.reshape(len(samples), -1).any(axis=1)
+    left = max(0, int(audible.argmax()) - round(.03 * sample_rate))
+    return left, left + round(RETAKE_INTRO_SECONDS * sample_rate)
+
+
 def scoring_clip(samples, sample_rate, failed_recordings=0):
-    """Return PCM, tempo and removed frames. Only shorten confirmed failed retakes."""
+    """Return PCM, tail tempo and trimmed silent frames. Never modify the source."""
     import numpy as np
 
     def standard():
         return speed_up(samples, sample_rate), SPEED, 0
 
-    if not failed_recordings:
+    if not failed_recordings or len(samples) < MIN_SECONDS * sample_rate:
         return standard()
 
-    clip = speed_up(samples, sample_rate, RETAKE_SPEED)
+    left, split = retake_bounds(samples, sample_rate)
+    minimum = int(np.ceil(1.8 * sample_rate))
+    if split - left + round((len(samples) - split) / RETAKE_SPEED) < minimum:
+        return standard()
+    # WSOLA copies the beginning of the suffix unaltered, so the splice joins
+    # consecutive original samples. Play the two parts as a single sound.
+    tail = _wsola(samples[split:], sample_rate, RETAKE_SPEED)
+    clip = np.concatenate((samples[left:split], tail))
     # Keep every nonzero sample in either channel, including quiet consonants.
     active = np.flatnonzero(clip.reshape(len(clip), -1).any(axis=1))
     if active.size <= .4 * sample_rate or len(clip) - 1 - active[-1] < .34 * sample_rate:
         return standard()
     # On shorter retakes keep enough of the original silence to reach 1.8 s.
-    minimum = int(np.ceil(1.8 * sample_rate))
-    if len(clip) < minimum:
-        return standard()
-    left = min(len(clip) - minimum, max(0, int(active[0]) - round(.03 * sample_rate)))
-    right = max(left + minimum, int(active[-1]) + 1 + round(.06 * sample_rate))
-    return clip[left:right], RETAKE_SPEED, len(clip) - (right - left)
+    right = max(minimum, int(active[-1]) + 1 + round(.06 * sample_rate))
+    return clip[:right], RETAKE_SPEED, left + len(clip) - right
