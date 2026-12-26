@@ -1058,12 +1058,11 @@ function renderUpdates(u) {
   $('version').hidden=!u;
   if (!u) return;
   $('version').textContent=`v${u.version} · ${u.pending?'等待更新':'版本与更新'}`;
-  $('updateMessage').textContent=u.message;
+  const message=u.automatic || u.busy ? u.message : `${u.message} · 自动检查已关闭`;
+  if ($('updateMessage').textContent!==message) $('updateMessage').textContent=message;
   $('localVersion').textContent='v'+u.version;
   $('remoteVersion').textContent=u.latest?'v'+u.latest:'尚未获取';
   $('lastCheck').textContent=u.last_check || '尚未检查';
-  $('updatePolicy').textContent=(u.automatic?`启动时及每 ${u.interval} 分钟自动检查更新。`:'已关闭自动检查。')+
-    '更新通过验证后，工作台会在读课和播放结束后重启。';
   $('checkUpdate').disabled=$('rollbackUpdate').disabled=u.busy;
   $('applyUpdate').disabled=u.busy || !u.available;
   $('rollbackUpdate').hidden=!u.previous || !['127.0.0.1','localhost'].includes(location.hostname);

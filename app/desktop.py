@@ -213,12 +213,35 @@ def wait_for_idle(web, server):
         print("@ls:deferred", flush=True)
 
 
+def update_message(state):
+    """Keep the tray's full timestamps in the API, but shorten the visible status."""
+    text = state["message"]
+    if state.get("busy"):
+        return text
+    # The first 12-hour launcher already appends a policy and timestamp.
+    stamp = state.get("next_check")
+    if stamp and text.endswith(stamp):
+        text = text.partition(" · ")[0]
+    if text == "后台已就绪" and state.get("latest") and state.get("available") is False:
+        text = "已是最新版本"
+    if not state.get("automatic") or not stamp:
+        return text
+    text = {
+        "上次检查未完成，继续使用当前版本": "检查未完成",
+        "检查更新失败，继续使用当前版本": "检查失败",
+        "更新未完成，保留当前版本": "更新未完成",
+    }.get(text, text)
+    return f"{text} · 下次更新 {stamp[11:16]}"
+
+
 def control(web, server):
     """The launcher owns the private pipes. No shutdown endpoint is exposed on HTTP."""
     print("@ls:ready", flush=True)
     for line in sys.stdin:
         if line.startswith("state "):
-            web.UPDATE_STATE = json.loads(base64.b64decode(line[6:]))
+            state = json.loads(base64.b64decode(line[6:]))
+            state["message"] = update_message(state)
+            web.UPDATE_STATE = state
         elif line.strip() in ("stop", "switch"):
             switching = line.strip() == "switch"
             try:

@@ -63,9 +63,9 @@ internal static partial class Launcher {
             finally { DestroyIcon(h); }
         }
     }
-    static int RunTray(Release v,string[] args,Version high) {
+    static int RunTray(Release v,string[] args,Version high,UpdateHistory history) {
         Application.EnableVisualStyles();
-        using (var tray = new Tray(v,args,high)) {
+        using (var tray = new Tray(v,args,high,history)) {
             Application.Run(tray);
             return tray.Result;
         }
@@ -75,19 +75,21 @@ internal static partial class Launcher {
         readonly Control dispatch = new Control();
         readonly NotifyIcon icon = new NotifyIcon();
         readonly ContextMenuStrip menu = new ContextMenuStrip();
-        readonly Timer periodic = new Timer {Interval=30*60*1000};
+        readonly Timer periodic = new Timer();
+        readonly UpdateHistory history;
         readonly Timer startup = new Timer {Interval=45000};
         readonly ToolStripMenuItem status, check, update, rollback, login, exit;
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
         Release active, pending, fallback;
         Version high, latest;
-        string message="正在启动", last="";
+        string message="正在启动";
         Process child;
         bool ready, working, closing, first=true, switching, stopped;
         internal int Result;
         const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
-        internal Tray(Release v,string[] options,Version limit) {
-            args=options; active=v; high=limit;
+        internal Tray(Release v,string[] options,Version limit,UpdateHistory checks) {
+            args=options; active=v; high=limit; history=checks;
+            if (history.SuccessUtcMs > 0) latest=new Version(history.LatestVersion);
             dispatch.CreateControl();
             var handle=dispatch.Handle;
             icon.Icon=AppIcon();
@@ -105,7 +107,7 @@ internal static partial class Launcher {
             icon.ContextMenuStrip=menu;
             icon.DoubleClick+=(s,e)=>OpenPage();
             icon.Visible=true;
-            periodic.Tick+=(s,e)=>Check(true,false);
+            periodic.Tick+=(s,e)=>{ periodic.Stop(); Check(true,false); };
             startup.Tick+=(s,e)=>{
                 startup.Stop();
                 if (!ready && child!=null && !child.HasExited) child.Kill();
@@ -161,9 +163,12 @@ internal static partial class Launcher {
         void Show(string text) {
             message=text;
             bool free=ready && !working && pending==null && !closing;
+            bool automatic=!args.Contains("--offline");
+            string next=automatic && history.AttemptUtcMs>0
+                ? UpdateHistory.LocalTime(history.AttemptUtcMs+UpdateHistory.PeriodMs) : "";
             var old=PreviousRelease();
             string title="LingoSpeak "+active.Number;
-            status.Text=title+" · "+message;
+            status.Text=title+" · "+message+(free && next!="" ? " · 下次更新 "+next.Substring(11,5) : "");
             icon.Text=status.Text.Substring(0,Math.Min(status.Text.Length,63));
             check.Enabled=free;
             update.Enabled=free && latest!=null && latest>active.Number;
@@ -172,10 +177,12 @@ internal static partial class Launcher {
             exit.Enabled=free;
             string data=json.Serialize(new {
                 version=active.Number.ToString(), latest=latest==null?"":latest.ToString(),
-                previous=old==null?"":old.Number.ToString(), last_check=last, message=message,
+                previous=old==null?"":old.Number.ToString(), last_check=UpdateHistory.LocalTime(history.SuccessUtcMs),
+                last_attempt=UpdateHistory.LocalTime(history.AttemptUtcMs), next_check=next,
+                message=message,
                 pending=pending==null?"":pending.Number.ToString(), busy=!free,
                 available=latest!=null && latest>active.Number,
-                interval=periodic.Interval/60000, automatic=!args.Contains("--offline")
+                interval=UpdateHistory.PeriodMs/60000, automatic=automatic
             });
             Send("state "+Convert.ToBase64String(Utf8.GetBytes(data)));
             Log(status.Text);
@@ -202,43 +209,56 @@ internal static partial class Launcher {
             switch(cmd) {
                 case "ready":
                     startup.Stop(); ready=true; fallback=null;
-                    Show(latest!=null && active.Number==latest ? "已是最新版本" : "后台已就绪");
+                    Show(history.AttemptUtcMs>history.SuccessUtcMs ? "检查未完成" :
+                         latest==null ? "后台已就绪" :
+                         latest>active.Number ? "可更新至 "+latest : "已是最新版本");
                     if(first && args.Contains("--open") && !args.Contains("--no-browser")) OpenPage();
-                    if(first && !args.Contains("--offline")) {
-                        periodic.Start(); Check(true,false);
-                    }
+                    ScheduleCheck();
                     first=false;
                     break;
                 case "busy":
                     switching=false;
-                    if(closing) { closing=false; Show("有任务运行，暂未退出"); Tip(message); }
+                    if(closing) { closing=false; Show("有任务运行，暂未退出"); Tip(message); ScheduleCheck(); }
                     if(pending!=null) Show("等待任务结束后更新");
                     break;
                 case "deferred":
                     switching=false; pending=null;
                     Show("无法确认任务状态，保留当前版本");
+                    ScheduleCheck();
                     break;
                 case "check": Check(false,true); break;
                 case "apply": Check(true,true); break;
                 case "rollback": Rollback(); break;
             }
         }
+        void ScheduleCheck() {
+            periodic.Stop();
+            if (args.Contains("--offline") || !ready || working || pending!=null || closing || stopped) return;
+            periodic.Interval=Math.Max(1,history.Remaining(UpdateHistory.Now));
+            periodic.Start();
+        }
         async void Check(bool apply,bool manual) {
             if(working || pending!=null || closing || !ready) return;
+            periodic.Stop();
+            if(!history.Begin(manual,UpdateHistory.Now)) { ScheduleCheck(); return; }
             working=true;
             Show("正在检查更新");
+            bool preparing=false;
             try {
                 var found=await Task.Run(()=>Latest());
-                last=DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"); latest=found.Number;
+                latest=found.Number;
+                history.Verified(latest);
                 if(found.Number > (manual?active.Number:high)) {
-                    if(apply) { await Stage(found,false); return; }
+                    if(apply) { preparing=true; await Stage(found,false); return; }
                     message="可更新至 "+found.Number;
                 } else message=found.Number>active.Number?"已跳过回退的版本":"已是最新版本";
             } catch(Exception ex) {
-                Log(ex.Message); message="更新未完成，保留当前版本";
+                Log(ex.Message);
+                message=preparing?"更新未完成":"检查失败";
             } finally {
                 working=false;
                 Show(message);
+                ScheduleCheck();
                 if(manual) Tip(message);
             }
         }
@@ -257,7 +277,7 @@ internal static partial class Launcher {
             working=true;
             try {await Stage(before,true);}
             catch(Exception ex) {Log(ex.Message); message="回退未完成"; Tip(message);}
-            finally {working=false; Show(message);}
+            finally {working=false; Show(message); ScheduleCheck();}
         }
         void Quit() {
             if(!ready || working || switching || pending!=null) return;

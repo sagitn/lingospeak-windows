@@ -10,6 +10,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
 
 [assembly: AssemblyTitle("LingoSpeak")]
 [assembly: AssemblyProduct("LingoSpeak for Windows")]
@@ -17,6 +18,7 @@ using System.Text.RegularExpressions;
 internal static partial class Launcher {
     const string Repo = "sagitn/lingospeak-windows";
     const string Raw = "https://raw.githubusercontent.com/" + Repo + "/";
+    const string Contents = "https://api.github.com/repos/" + Repo + "/contents/";
     const int MaxIndex = 262144;
     static readonly Encoding Utf8 = new UTF8Encoding(false, true);
     static string Root, Current, Previous, Cache, Versions;
@@ -25,6 +27,93 @@ internal static partial class Launcher {
     static readonly Dictionary<string, long> Offsets = new Dictionary<string, long>();
     static int Downloads;
     static long Bytes;
+
+    // The exclusive startup.lock covers this file for both the CLI and the tray.
+    // Record the attempt before going online, even if the request will fail.
+    sealed class UpdateHistory {
+        internal const int PeriodMs = 12 * 60 * 60 * 1000;
+        static string HistoryPath { get { return Path.Combine(Root, "update-check.json"); } }
+        internal static long Now { get { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); } }
+        public long AttemptUtcMs { get; set; }
+        public long SuccessUtcMs { get; set; }
+        public string LatestVersion { get; set; }
+
+        internal static string LocalTime(long ms) {
+            return ms <= 0 ? "" : DateTimeOffset.FromUnixTimeMilliseconds(ms).ToLocalTime()
+                .ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+        }
+        internal int Remaining(long now) {
+            if (AttemptUtcMs <= 0) return 0;
+            return (int)Math.Max(0, PeriodMs - Math.Max(0, now - AttemptUtcMs));
+        }
+        internal static UpdateHistory Load() {
+            try {
+                if (File.Exists(HistoryPath)) {
+                    var state = new JavaScriptSerializer().Deserialize<UpdateHistory>(
+                        File.ReadAllText(HistoryPath, Utf8));
+                    Version v;
+                    if (state == null || state.AttemptUtcMs <= 0 || state.SuccessUtcMs < 0 ||
+                        (state.SuccessUtcMs > 0 && !Version.TryParse(state.LatestVersion, out v)))
+                        throw new InvalidDataException("检查记录无效");
+                    LocalTime(checked(state.AttemptUtcMs + PeriodMs));
+                    LocalTime(state.SuccessUtcMs);
+                    return state;
+                }
+            } catch (Exception ex) { Log("无法读取更新检查记录：" + ex.Message); }
+            return new UpdateHistory();
+        }
+        bool Save() {
+            try {
+                string temp = HistoryPath + ".new";
+                File.WriteAllText(temp, new JavaScriptSerializer().Serialize(this), Utf8);
+                if (File.Exists(HistoryPath)) File.Replace(temp, HistoryPath, null);
+                else File.Move(temp, HistoryPath);
+                return true;
+            } catch (Exception ex) { Log("无法保存更新检查记录：" + ex.Message); return false; }
+        }
+        internal bool Begin(bool manual, long now) {
+            if (!manual && Remaining(now) > 0) return false;
+            AttemptUtcMs = now;
+            if (Save() || manual) return true;
+            Log("本次自动检查已跳过，可手动检查更新");
+            return false;
+        }
+        internal void Verified(Version version) {
+            SuccessUtcMs = Now;
+            LatestVersion = version.ToString();
+            Save();
+        }
+    }
+
+    // Each check has its own transport choice, shared by the signed index and
+    // the application files it references. A new check starts at Raw again.
+    sealed class GitHubSource {
+        readonly Func<string,Stream,int,int,bool> fetch;
+        readonly Action<int> delay;
+        bool useApi;
+        internal GitHubSource() : this(TryFetch, System.Threading.Thread.Sleep) {}
+        internal GitHubSource(Func<string,Stream,int,int,bool> read, Action<int> wait) {
+            fetch = read;
+            delay = wait;
+        }
+        internal void Get(string gitRef, string path, Stream dest, int limit, int timeout) {
+            if (!useApi) {
+                string url = Raw + gitRef + "/" + path;
+                for (int attempt = 1; attempt <= 3; attempt++) {
+                    if (fetch(url, dest, limit, timeout)) return;
+                    if (attempt == 3) break;
+                    int seconds = attempt == 1 ? 1 : 3;
+                    Log("GitHub Raw HTTP 503：" + path + "，" + seconds + " 秒后重试");
+                    delay(seconds * 1000);
+                }
+                useApi = true;
+                Log("GitHub Raw 连续 3 次 HTTP 503，本次更新改用 GitHub API");
+            }
+            string api = Contents + path + "?ref=" + Uri.EscapeDataString(gitRef);
+            if (!fetch(api, dest, limit, timeout)) throw new WebException("GitHub API HTTP 503");
+            Log("GitHub API 已获取 " + path);
+        }
+    }
 
     class Item {
         internal string Name, Hash, Url;
@@ -35,10 +124,12 @@ internal static partial class Launcher {
     class Release {
         internal byte[] Index;
         internal Version Number;
+        internal readonly GitHubSource Source;
         internal readonly List<Item> Items = new List<Item>();
         internal string App { get { return Path.Combine(Versions, Number.ToString()); } }
         internal string Runtime;
-        internal Release(byte[] signed) {
+        internal Release(byte[] signed, GitHubSource source = null) {
+            Source = source ?? new GitHubSource();
             Index = signed;
             int split = Array.IndexOf(signed, (byte)10);
             if (split <= 0 || signed.Length > MaxIndex) throw new InvalidDataException("版本清单无效");
@@ -63,8 +154,7 @@ internal static partial class Launcher {
                 if (x.Size < 1 || x.Size > 536870912 || !names.Add(x.Name) ||
                     !Regex.IsMatch(x.Name, @"^(app/([A-Za-z0-9_-]+/)*[\w.-]+\.(py|js|css|html|svg)|lib/[\w.+-]+\.(whl|zip))$"))
                     throw new InvalidDataException("更新文件名或大小无效");
-                if (x.App) x.Url = Raw + "v" + Number + "/" + x.Name;
-                else if (!(x.Url.StartsWith("https://files.pythonhosted.org/packages/", StringComparison.Ordinal) ||
+                if (!x.App && !(x.Url.StartsWith("https://files.pythonhosted.org/packages/", StringComparison.Ordinal) ||
                            x.Url.StartsWith("https://www.python.org/ftp/python/", StringComparison.Ordinal) ||
                            x.Url.StartsWith("https://github.com/Genymobile/scrcpy/releases/download/", StringComparison.Ordinal)))
                     throw new InvalidDataException("依赖来源无效");
@@ -112,25 +202,41 @@ internal static partial class Launcher {
         }
         if (!exact && input.ReadByte() >= 0) throw new InvalidDataException("下载超出预期大小");
     }
-    static void Fetch(string url, Stream dest, int limit, int timeout) {
+    // Only a 503 before any bytes are written is retryable. Never retry a
+    // partial response, invalid signature or hash via a different endpoint.
+    static bool TryFetch(string url, Stream dest, int limit, int timeout) {
         var req = (HttpWebRequest)WebRequest.Create(url);
         req.Timeout = timeout;
         req.ReadWriteTimeout = timeout;
         req.UserAgent = "LingoSpeak-Windows/1";
         req.UseDefaultCredentials = false;
-        req.MaximumAutomaticRedirections = 5;
-        using (var response = req.GetResponse()) {
+        bool api = url.StartsWith(Contents, StringComparison.Ordinal);
+        if (api) req.Accept = "application/vnd.github.raw+json";
+        if (api || url.StartsWith(Raw, StringComparison.Ordinal)) req.AllowAutoRedirect = false;
+        else req.MaximumAutomaticRedirections = 5;
+        HttpWebResponse response;
+        try { response = (HttpWebResponse)req.GetResponse(); }
+        catch (WebException ex) {
+            using (var error = ex.Response as HttpWebResponse) {
+                if (error != null && error.StatusCode == HttpStatusCode.ServiceUnavailable) return false;
+            }
+            throw;
+        }
+        using (response) {
             if (response.ResponseUri.Scheme != Uri.UriSchemeHttps) throw new InvalidDataException("需要 HTTPS");
+            if (response.StatusCode != HttpStatusCode.OK) throw new WebException("HTTP " + (int)response.StatusCode);
             using (var input = response.GetResponseStream()) Copy(input, dest, limit, false);
         }
+        return true;
     }
-    static Release Latest() {
+    static Release Latest(GitHubSource source = null) {
+        if (source == null) source = new GitHubSource();
         using (var m = new MemoryStream()) {
-            Fetch(Raw + "main/stable.txt", m, MaxIndex, 6000);
-            return new Release(m.ToArray());
+            source.Get("main", "stable.txt", m, MaxIndex, 6000);
+            return new Release(m.ToArray(), source);
         }
     }
-    static string Obtain(Item x, bool offline) {
+    static string Obtain(Release v, Item x, bool offline) {
         string path = Path.Combine(Cache, x.Hash);
         if (Valid(path, x)) return path;
         string temp = path + ".part";
@@ -143,7 +249,8 @@ internal static partial class Launcher {
                 } else {
                     if (offline) throw new IOException("本地缺少 " + x.Name);
                     Console.WriteLine("下载 {0}  {1:N0} B", x.Name, x.Size);
-                    Fetch(x.Url, dest, x.Size, 90000);
+                    if (x.App) v.Source.Get("v" + v.Number, x.Name, dest, x.Size, 90000);
+                    else if (!TryFetch(x.Url, dest, x.Size, 90000)) throw new WebException("依赖下载 HTTP 503");
                     Downloads++;
                     Bytes += x.Size;
                 }
@@ -187,7 +294,7 @@ internal static partial class Launcher {
         Directory.CreateDirectory(temp);
         try {
             foreach (var x in v.Items.Where(i => !i.App))
-                Unpack(Obtain(x, offline), x.Name, temp);
+                Unpack(Obtain(v, x, offline), x.Name, temp);
             File.WriteAllText(Path.Combine(temp, @"python\python312._pth"),
                               "python312.zip\n.\n..\\site\n", Utf8);
             Directory.Move(temp, v.Runtime);
@@ -232,7 +339,7 @@ internal static partial class Launcher {
                 foreach (var x in v.Items.Where(i => i.App)) {
                     string dst = Path.Combine(temp, x.Name.Substring(4));
                     Directory.CreateDirectory(Path.GetDirectoryName(dst));
-                    File.Copy(Obtain(x, offline), dst);
+                    File.Copy(Obtain(v, x, offline), dst);
                 }
                 Directory.Move(temp, v.App);
             } finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
@@ -274,8 +381,12 @@ internal static partial class Launcher {
             Activate(Seed, true);
             v = Seed;
         }
+        var history = UpdateHistory.Load();
         if (check) {
+            if (offline) { Log("离线模式，已跳过检查"); return 0; }
+            history.Begin(true, UpdateHistory.Now);
             var candidate = Latest();
+            history.Verified(candidate.Number);
             Console.WriteLine("本机 {0}，线上 {1}。", v.Number, candidate.Number);
             Log("本机 " + v.Number + "，线上 " + candidate.Number);
             return 0;
@@ -291,12 +402,13 @@ internal static partial class Launcher {
         }
         if (Interactive(args)) {
             CheckApp(v);
-            return RunTray(v, args, high);
+            return RunTray(v, args, high, history);
         }
         try {
-            if (!offline) {
+            if (!offline && history.Begin(args.Contains("--update"), UpdateHistory.Now)) {
                 Console.WriteLine("检查 GitHub 更新…");
                 var latest = Latest();
+                history.Verified(latest.Number);
                 if (latest.Number > high) { Activate(latest, false); v = latest; }
                 else Console.WriteLine("没有待安装的更新。");
             }

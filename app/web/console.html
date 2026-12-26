@@ -233,12 +233,14 @@
   <dialog id="updates" aria-labelledby="updatesTitle">
     <div class="row"><h2 id="updatesTitle" data-i="refresh">版本与更新</h2><button class="icon-btn" data-close data-i="x" aria-label="关闭"></button></div>
     <p id="updateMessage" role="status"></p>
-    <dl>
-      <dt>当前版本</dt><dd id="localVersion"></dd>
-      <dt>线上版本</dt><dd id="remoteVersion"></dd>
-      <dt>上次检查</dt><dd id="lastCheck"></dd>
-    </dl>
-    <small id="updatePolicy"></small>
+    <details>
+      <summary>版本详情</summary>
+      <dl>
+        <dt>当前版本</dt><dd id="localVersion"></dd>
+        <dt>线上版本</dt><dd id="remoteVersion"></dd>
+        <dt>上次检查</dt><dd id="lastCheck"></dd>
+      </dl>
+    </details>
     <div class="row dialog-foot">
       <button id="checkUpdate" class="secondary">检查更新</button>
       <button id="applyUpdate" class="primary">立即更新</button>
