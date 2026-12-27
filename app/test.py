@@ -8,8 +8,10 @@ if os.name == "nt" and __name__ == "__main__":
 import asyncio
 import hashlib
 import json
+import sqlite3
 import subprocess
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from pathlib import Path
 from typing import Optional, Tuple, List, Dict
 
@@ -331,8 +333,103 @@ def _scoring_audio(path, failed_recordings=0):
         return path, AFTER_PLAY_DELAY
 
 
-def _prepare_recording(path, failed_recordings, text):
+class PhraseMemory:
+    """跨任务只保存切点成绩。同一轮补读排除已失败的片段，重进章节仍有效。"""
+    path = Path("phrase_cues.sqlite3")
+    XP_BY_TENS = {6: 1, 7: 10, 8: 15, 9: 20, 10: 20}
+
+    def __init__(self):
+        self.tried = {}
+        self.pending_xp = 0
+
+    @staticmethod
+    def fingerprint(key, pcm, hz):
+        h = hashlib.sha256(json.dumps([key, hz, pcm.shape]).encode())
+        h.update(pcm.tobytes())
+        return h.hexdigest()
+
+    def history(self, audio):
+        try:
+            if self.path.is_file():
+                with closing(sqlite3.connect(self.path, timeout=.25)) as db:
+                    return {k: n for k, n in db.execute(
+                        "SELECT cut, streak FROM cues WHERE audio=?", (audio,))
+                        if type(k) is int and type(n) is int and -2 <= n <= 2}
+        except (OSError, sqlite3.Error) as exc:
+            log(f"⚠️ 读取短语记录失败，按音频选段：{exc}")
+        return {}
+
+    def save(self, phrase, success):
+        # 连续两次独立加经验才优先；连续两次失败则降到最后。文件与经验账本分开。
+        try:
+            with closing(sqlite3.connect(self.path, timeout=.25)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS cues (audio TEXT, cut INTEGER,"
+                           " streak INTEGER, PRIMARY KEY(audio, cut))")
+                db.execute("""
+                    INSERT INTO cues VALUES (?, ?, ?)
+                    ON CONFLICT(audio,cut) DO UPDATE SET streak =
+                    CASE WHEN streak * excluded.streak > 0 THEN 2 * excluded.streak
+                         ELSE excluded.streak END
+                """, (*phrase, 1 if success else -1))
+        except (OSError, sqlite3.Error) as exc:
+            log(f"⚠️ 短语记录保存失败，继续读课：{exc}")
+
+    def choose(self, feedback, pcm, hz, cuts):
+        if not cuts:
+            return None, None, False
+        if not feedback or not feedback.audio_key[0]:
+            return cuts[0], None, False
+        audio = self.fingerprint(feedback.audio_key, pcm, hz)
+        history = self.history(audio)
+        tried = [k for src, k in self.tried.get(feedback.audio_key, []) if src == audio]
+        choices = [c for c in cuts if c.key not in tried]
+        if not choices:
+            return None, None, False
+
+        def priority(cut):
+            n = history.get(cut.key, 0)
+            same_side = bool(tried) and (tried[-1] < 0) == cut.suffix
+            return (0 if n == 2 else 2 if n == -2 else 1, same_side)
+
+        cut = min(choices, key=priority)
+        return cut, (audio, cut.key), history.get(cut.key) == 2
+
+    def reject(self, feedback):
+        self.tried.setdefault(feedback.audio_key, []).append(feedback.phrase)
+        self.save(feedback.phrase, False)
+        log("🔁 本段补读未成功，下次重录换段，无其他合适短语时读整句")
+
+    def scored(self, feedback, previous, current):
+        score = feedback.score
+        # 经验档位只用来排除异常及合并到账，账本仍只记录实测值。
+        expected = self.XP_BY_TENS.get(score // 10, 0)
+        clean = not self.pending_xp
+        # 如果上题延迟、之后连续几题都只到账一笔，仍然无法单独归因。
+        observed = max(0, current - previous) if previous is not None and current is not None else 0
+        self.pending_xp = max(0, self.pending_xp + expected - observed)
+
+        if feedback.phrase and score < 60:
+            self.reject(feedback)
+            return
+        self.tried.pop(feedback.audio_key, None)
+        if not feedback.phrase:
+            return
+        if (clean and previous is not None and current is not None
+                and feedback.xp_before == previous and feedback.xp_after == current
+                and observed == expected):
+            self.save(feedback.phrase, True)
+            log(f"📈 本段短语已核实经验 +{observed}")
+        else:
+            log("📊 无法单独核实本段经验，跳过本次切点学习")
+
+
+PHRASES = PhraseMemory()
+
+
+def _prepare_recording(path, failed_recordings, text, feedback=None):
     """返回播放源、播完等待和首次检查录音的延迟。所有音频处理都在开录前完成。"""
+    if feedback is not None:
+        feedback.phrase = None
     if failed_recordings:
         try:
             original = pygame.mixer.Sound(str(path))
@@ -346,16 +443,21 @@ def _prepare_recording(path, failed_recordings, text):
             pcm = pygame.sndarray.array(original)
             if abs(len(pcm) / hz - duration) > .01:
                 raise ValueError("解码时长异常")
-            result = speech_tempo.phrase_clip(pcm, hz, text)
-            if result is not None:
-                clip, suffix, calibrated = result
+            cuts = speech_tempo.phrase_cuts(pcm, hz, text)
+            cut, phrase, learned = PHRASES.choose(feedback, pcm, hz, cuts)
+            if cut is not None:
+                clip = speech_tempo.render_phrase(pcm, hz, cut)
                 sound = pygame.sndarray.make_sound(clip)
                 if abs(sound.get_length() - len(clip) / hz) > .002:
                     raise ValueError("短语播放时长异常")
-                part = "后半句" if suffix else "开头短语"
-                cue = "已校准" if calibrated else "估算"
+                part = "后半句" if cut.suffix else "开头短语"
+                cue = {"calibrated": "已校准", "pause": "自然停顿", "estimate": "估算"}[cut.kind]
+                reuse = "复用已加分切点，" if learned else ""
                 log(f"🔊 原速补读，仅播放{part}（{cue}切点），"
-                    f"{duration:.3f} → {sound.get_length():.3f} 秒，播完等待 {PHRASE_AFTER_PLAY_DELAY:.2f} 秒")
+                    f"{reuse}切点 {abs(cut.key) / hz:.3f} 秒，{duration:.3f} → "
+                    f"{sound.get_length():.3f} 秒，播完等待 {PHRASE_AFTER_PLAY_DELAY:.2f} 秒")
+                if feedback is not None:
+                    feedback.phrase = phrase
                 return sound, PHRASE_AFTER_PLAY_DELAY, PHRASE_FIRST_CHECK
             log("🔊 未找到合适的短语切点，使用整句补读")
         except Exception as exc:
@@ -1294,16 +1396,21 @@ def verify_header(root):
             raise AccountChanged('右上角 UI 与启动账号不符，停止读课')
 
 
-def read_experience(d) -> Optional[int]:
+def read_experience(d, feedback=None) -> Optional[int]:
     global LAST_LEDGER_XP
     try:
-        root = ET.fromstring(d.dump_hierarchy())
+        xml = d.dump_hierarchy()
+        root = ET.fromstring(xml)
         value = course_ui.header_xp(root)
     except Exception:
         return None
     verify_header(root)
     if value is None:
         return None
+    if (feedback is not None and feedback.phrase and RUN_USER
+            and course_ui.user_id(root) == RUN_USER and _same_card(root, feedback.expected)
+            and "评分中" not in xml and _parse_score_dump(xml) == feedback.score):
+        feedback.xp_after = value
     if RUN_LEDGER is not None and RUN_LEDGER.run_id is not None:
         if LAST_LEDGER_XP is None or value > LAST_LEDGER_XP:
             RUN_LEDGER.observe(value)
@@ -2140,14 +2247,23 @@ class CardFeedback:
         self.audio_key = (RUN_USER, expected[0], sanitize_text(expected[1]))
         self.score = None
         self.submitted = False
+        self.phrase = None
+        self.xp_before = self.xp_after = None
 
     def before_record(self, xml):
         # 续读时也可能直接停在有反馈的题目。只取按录音键之前核对过的同一帧。
+        self.xp_before = course_ui.header_xp(ET.fromstring(xml)) if self.phrase else None
+        self.xp_after = None
         shown = _parse_score_dump(xml)
         if shown is not None:
             if self.score is not None and self.score != shown:
                 raise ScorePending("重录前本题分数已变化，保留现场")
             self.score = shown
+
+    def before_submit(self, xml):
+        # _score_retry_point 已核对原账号和原题。补点前经验有变化也不能单独归因。
+        if self.xp_before is not None and course_ui.header_xp(ET.fromstring(xml)) != self.xp_before:
+            self.xp_before = None
 
     def can_leave(self, root, xml, score):
         if not RUN_USER or course_ui.user_id(root) != RUN_USER or not _same_card(root, self.expected):
@@ -2427,7 +2543,7 @@ def _wait_for_score(d, native, expected, previous_score):
         if visible_failure or no_signal < SCORE_NO_SIGNAL_PROBES:
             continue
         # 已回到可再次提交的状态，稳定无新分数，按本次提交的提示处理。
-        return None, None, failure or ('failed' if saw_analyzing else None), xml
+        return None, None, failure or ('no_result' if saw_analyzing else None), xml
     raise ScorePending("等待评分超时，未确认提交结果，不重复录音或翻题")
 
 
@@ -2435,9 +2551,12 @@ def click_score(d, expected, feedback=None) -> Tuple[bool, Optional[str]]:
     """同一录音最多点击三次。只有明确的 WebSocket 失败可以触发第二次补点。"""
     LAST_SCORE_VALUE["v"] = None
     previous_score = feedback.score if feedback is not None else None
-    point = _score_retry_point(d.dump_hierarchy(), expected, previous_score)
+    xml = d.dump_hierarchy()
+    point = _score_retry_point(xml, expected, previous_score)
     if point is None:
         return False, None
+    if feedback is not None:
+        feedback.before_submit(xml)
     native = _score_tap(d, point)
     if feedback is not None:
         feedback.submitted = True
@@ -2449,7 +2568,7 @@ def click_score(d, expected, feedback=None) -> Tuple[bool, Optional[str]]:
             return True, cap
         if score is not None:
             LAST_SCORE_VALUE["v"] = score
-            if feedback is not None:
+            if feedback is not None and not (feedback.phrase and score < 60):
                 SCORE_FAILURES.failed_recordings.pop(feedback.audio_key, None)
             SCORE_FAILURES.reset()
             return True, None
@@ -2461,6 +2580,13 @@ def click_score(d, expected, feedback=None) -> Tuple[bool, Optional[str]]:
             websocket_errors += 1
             if websocket_errors == 3 and feedback is not None:
                 SCORE_FAILURES.note_failed_recording(feedback.audio_key)
+                if feedback.phrase:
+                    PHRASES.reject(feedback)
+                else:
+                    # 所有候选耗尽、整句兜底也失败后，下一轮可重新选段。
+                    PHRASES.tried.pop(feedback.audio_key, None)
+        elif failure == 'failed' and feedback is not None and feedback.phrase:
+            PHRASES.reject(feedback)
         if failure:
             SCORE_FAILURES.failed(expected[0], expected[2], feedback)
         if failure == 'websocket' and attempt < 2:
@@ -2469,6 +2595,8 @@ def click_score(d, expected, feedback=None) -> Tuple[bool, Optional[str]]:
             log("🔁 连续 4 次探测无「评分中」无分数，重做一次评分")
         else:
             break
+        if feedback is not None:
+            feedback.before_submit(xml)
         native = _score_tap(d, point)
     return True, None
 
@@ -2643,7 +2771,7 @@ def answer_one_question(d, player: AudioPlayer, counter, progress: dict) -> Opti
             raise SpeakerOffline(f"播放器初始化失败：{e}") from e
         if prepared is None:
             failed_recordings = SCORE_FAILURES.failed_recordings.get(feedback.audio_key, 0)
-            prepared = _prepare_recording(audio_path, failed_recordings, q)
+            prepared = _prepare_recording(audio_path, failed_recordings, q, feedback)
         source, tail_delay, first_check = prepared
         if not start_record(d, expected, feedback, first_check):
             raise RecordingFailed("未确认录音开始，未播放也未评分", feedback)
@@ -2675,13 +2803,15 @@ def answer_one_question(d, player: AudioPlayer, counter, progress: dict) -> Opti
         feedback.score = q_score
         feedback.submitted = False
         if failed_recordings:
-            # 本次已出分，低分重录或高分模式继续读时都从原文件恢复首次语速。
+            # 补读低于 60 分换段，其他已出分的重录从原文件恢复首次语速。
             prepared = None
-        read_experience(d)
+        previous_xp = LAST_LEDGER_XP
+        current_xp = read_experience(d, feedback)
         DAILY_SCORE_COUNT += 1
         save_daily_score_count(DAILY_SCORE_COUNT)
         append_score_log(progress.get("_title", ""), q, q_score)
         log(f"💯 本题得分: {q_score}")
+        PHRASES.scored(feedback, previous_xp, current_xp)
         # 连续 0 分 → 扬声器大概率离线（AI 听不到播放），停止运行等待排查
         if q_score == 0:
             ZERO_STREAK["n"] += 1
@@ -3010,9 +3140,10 @@ DAILY_SCORE_COUNT = 0
 
 
 def main_loop(d):
-    global DAILY_SCORE_COUNT
+    global DAILY_SCORE_COUNT, PHRASES
     SCORE_FAILURES.reset()
     SCORE_FAILURES.failed_recordings.clear()
+    PHRASES = PhraseMemory()
     player = AudioPlayer()
     # 换账号继续刷：重置今日评分计数与今日章节进度（LINGO_RESET_DAILY=1）
     if os.environ.get("LINGO_RESET_DAILY") == "1" and not FARM_MODE:
