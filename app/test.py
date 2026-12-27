@@ -135,6 +135,9 @@ CHAPTER_ENTER_WAIT = 5.0            # 进入章节后等待卡片出现
 MINI_PROGRAM_LAUNCH_WAIT = 8.0      # 打开小程序后等待
 AFTER_PLAY_DELAY = 0.5
 FAST_AFTER_PLAY_DELAY = 0.25
+RECORD_FIRST_CHECK = .4
+PHRASE_FIRST_CHECK = .04
+PHRASE_AFTER_PLAY_DELAY = .12
 RECORD_START_TIMEOUT = 5.0         # 等待本题按钮从准备中变成录音中
 RECORD_FINISH_TIMEOUT = 6.0        # 等待录音结束、回放和评分都可用
 RECORD_CHECK_INTERVAL = .2
@@ -299,7 +302,7 @@ def get_or_create_tts(text: str) -> Path:
 # 播放器
 # ==============================
 def _scoring_audio(path, failed_recordings=0):
-    """在按录音前处理本句。新生成与命中缓存的音频均按解码时长判断。"""
+    """准备整句音频。首次朗读与无法截取短语的补读均按解码时长判断。"""
     try:
         original = pygame.mixer.Sound(str(path))
         duration = original.get_length()
@@ -326,6 +329,39 @@ def _scoring_audio(path, failed_recordings=0):
     except Exception as exc:
         log(f"⚠️ 无法准备变速音频，本句原速播放：{exc}")
         return path, AFTER_PLAY_DELAY
+
+
+def _prepare_recording(path, failed_recordings, text):
+    """返回播放源、播完等待和首次检查录音的延迟。所有音频处理都在开录前完成。"""
+    if failed_recordings:
+        try:
+            original = pygame.mixer.Sound(str(path))
+            duration = original.get_length()
+            if duration < speech_tempo.MIN_SECONDS:
+                log(f"🔊 评分音频 {duration:.3f} 秒，原速")
+                return path, AFTER_PLAY_DELAY, RECORD_FIRST_CHECK
+            if pygame.mixer.find_channel() is None:
+                raise RuntimeError("没有可用的播放声道")
+            hz, _, _ = pygame.mixer.get_init()
+            pcm = pygame.sndarray.array(original)
+            if abs(len(pcm) / hz - duration) > .01:
+                raise ValueError("解码时长异常")
+            result = speech_tempo.phrase_clip(pcm, hz, text)
+            if result is not None:
+                clip, suffix, calibrated = result
+                sound = pygame.sndarray.make_sound(clip)
+                if abs(sound.get_length() - len(clip) / hz) > .002:
+                    raise ValueError("短语播放时长异常")
+                part = "后半句" if suffix else "开头短语"
+                cue = "已校准" if calibrated else "估算"
+                log(f"🔊 原速补读，仅播放{part}（{cue}切点），"
+                    f"{duration:.3f} → {sound.get_length():.3f} 秒，播完等待 {PHRASE_AFTER_PLAY_DELAY:.2f} 秒")
+                return sound, PHRASE_AFTER_PLAY_DELAY, PHRASE_FIRST_CHECK
+            log("🔊 未找到合适的短语切点，使用整句补读")
+        except Exception as exc:
+            log(f"⚠️ 短语准备失败，使用整句补读：{exc}")
+    source, delay = _scoring_audio(path, failed_recordings)
+    return source, delay, RECORD_FIRST_CHECK
 
 
 class AudioPlayer:
@@ -2185,7 +2221,7 @@ def _wait_record(d, expected, wanted, timeout, previous_score=None):
     return 'unknown', None, None
 
 
-def start_record(d, expected, feedback=None) -> bool:
+def start_record(d, expected, feedback=None, first_check=RECORD_FIRST_CHECK) -> bool:
     """每次只从确定的空闲态点录音，准备中不补点。"""
     requested = False
     for attempt in range(3):
@@ -2200,7 +2236,7 @@ def start_record(d, expected, feedback=None) -> bool:
             tap(d, *point)
             requested = True
             log(f"🎙️ 已请求录音（{attempt+1}/3），等待确认")
-            time.sleep(.4)
+            time.sleep(first_check)
             state, _, _ = _wait_record(d, expected, ('recording',), RECORD_START_TIMEOUT)
             if state != 'recording' and not MIC_PERMISSION_OK['confirmed']:
                 # 允许麦克风后小程序可能已经开始录音，先复查再决定是否需要重按。
@@ -2607,9 +2643,9 @@ def answer_one_question(d, player: AudioPlayer, counter, progress: dict) -> Opti
             raise SpeakerOffline(f"播放器初始化失败：{e}") from e
         if prepared is None:
             failed_recordings = SCORE_FAILURES.failed_recordings.get(feedback.audio_key, 0)
-            prepared = _scoring_audio(audio_path, failed_recordings)
-        source, tail_delay = prepared
-        if not start_record(d, expected, feedback):
+            prepared = _prepare_recording(audio_path, failed_recordings, q)
+        source, tail_delay, first_check = prepared
+        if not start_record(d, expected, feedback, first_check):
             raise RecordingFailed("未确认录音开始，未播放也未评分", feedback)
         log(f"🔊 录音中播放: {q}" + (f"（重读 {retries}/{MAX_LOW_SCORE_RETRIES}）" if retries else ""))
         try:
